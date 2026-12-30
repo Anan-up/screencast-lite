@@ -1,4 +1,20 @@
-[English](README.md) | [简体中文](README_Simplified_Chinese.md) | [繁體中文](README_Classical_Chinese.md)
+<p align="center">
+  <img width="100%" src="https://repository-images.githubusercontent.com/1411291487/d781ac78-cf10-44e7-b0fc-fdb697c7d9ba" alt="Screencast Lite · Anan Island pixel art">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Built%20with-WebRTC-32699a?style=flat-square&amp;labelColor=1e3553" alt="Built with · WebRTC">
+  <img src="https://img.shields.io/badge/Pairing-QR%20or%20PIN-137768?style=flat-square&amp;labelColor=1e3553" alt="Pairing · QR or PIN">
+</p>
+
+<p align="center">
+  <strong><a href="#user-content-guide">Guide</a> · <a href="https://github.com/Anan-up/screencast-lite/tree/main/server">Source</a> · <a href="LICENSE">License</a> · <a href="https://github.com/Anan-up#user-content-01-studio">Anan Island</a></strong><br>
+  <sub>English · <a href="README_Simplified_Chinese.md">Simplified Chinese</a> · <a href="README_Classical_Chinese.md">Traditional Chinese</a></sub>
+</p>
+
+> **Design note** · A four-digit code lets you pair a display using just a keyboard. On a phone, scanning the QR code gets you into the same room.
+
+<a name="guide"></a>
 
 # Screencast Lite
 
