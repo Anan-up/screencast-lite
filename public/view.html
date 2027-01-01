@@ -326,7 +326,6 @@
   </div>
 </div>
 
-<script src="/js/qrcode.js"></script>
 <script src="/js/core.js"></script>
 <script src="/js/viewer.js"></script>
 <script>
@@ -604,11 +603,14 @@
       log('已切换到中继播放', m.mime);
     });
 
-    // 主机侧无法启动中继（如浏览器不支持 MediaRecorder）
+    // 编码器不可用时清理旧会话，保留房间码供用户直接重试。
     signal.on('relay-failed', (m) => {
-      log('中继启动失败', m.reason);
-      showBanner('warn', '直连不可用且中转启动失败，请刷新页面重试');
-      el.hudMode.textContent = '链路异常';
+      log('中继不可用', m.reason);
+      const code = roomCode;
+      leave();
+      el.codeInput.value = code || '';
+      setJoinHint(m.reason === 'recorder-error'
+        ? '中转编码中断，请点击连接重试' : '直连和中转均不可用，请检查发送端后重试', true);
     });
 
     // 注：这里**没有** `relay-mime` handler。
@@ -681,7 +683,6 @@
       // 已有中继播放时优先中继，忽略迟到的 P2P 轨道
       if (vx.mode === 'relay' || vx.mode === 'relay-blob') return;
       el.video.srcObject = stream;
-      el.video.classList.add('on');
       el.video.play().catch(() => {
         showBanner('warn', '浏览器拦截了自动播放，请点一下画面');
       });
@@ -704,10 +705,13 @@
     });
 
     vx.on('relay-mode', ({ mode, degraded }) => {
+      // 直连协商失败时可能从未收到过 P2P track。
       el.hudMode.textContent = degraded ? '中转·兼容' : '服务器中转';
       goLive();
       log('中继播放已就绪', mode, degraded ? '(降级兼容模式)' : '');
     });
+
+    vx.on('play-blocked', () => showBanner('warn', '浏览器拦截了自动播放，请点一下画面'));
 
     vx.on('relay-error', (e) => {
       showBanner('warn', '中转播放初始化失败');
@@ -721,6 +725,7 @@
     if (!liveSince) liveSince = Date.now();
     el.standby.classList.add('gone');
     el.stage.classList.add('live');
+    el.video.classList.add('on');
     showBanner('live', '投屏中', 1600);
     startStats();
   }
@@ -738,6 +743,7 @@
   // ---------------- 加入流程 ----------------
   function submitJoin() {
     const raw = el.codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (joined && roomCode === raw) return;
     if (raw.length < 4) {
       showJoinError('请输入完整的房间码');
       el.codeInput.classList.add('shake');
@@ -1262,7 +1268,10 @@
     setJoinHint('按 Enter 快速连接');
     // 满 4 位自动尝试
     if (el.codeInput.value.length === 4 && /^[A-Z0-9]{4}$/.test(el.codeInput.value)) {
-      setTimeout(() => { if (!joined) submitJoin(); }, 260);
+      const code = el.codeInput.value;
+      setTimeout(() => {
+        if (!joined && !el.btnJoin.disabled && el.codeInput.value === code) submitJoin();
+      }, 260);
     }
   });
   el.codeInput.addEventListener('keydown', (e) => {
@@ -1349,12 +1358,8 @@
   if (pre && pre.length >= 4) {
     el.codeInput.value = pre;
     setJoinHint('正在自动连接…');
-    // 等信令就绪后自动加入
-    const tryAuto = () => {
-      if (signal.state === 1) doJoin(pre);
-      else setTimeout(tryAuto, 200);
-    };
-    tryAuto();
+    // 首次连接与重连统一由 open 回调发起，避免轮询与手动提交重复入房。
+    roomCode = pre;
   } else {
     setJoinHint('按 Enter 快速连接');
     setTimeout(() => el.codeInput.focus(), 300);

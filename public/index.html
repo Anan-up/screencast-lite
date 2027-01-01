@@ -146,12 +146,8 @@
   </div>
 </div>
 
-<script src="/js/qrcode.js"></script>
-<script src="/js/core.js"></script>
 <script>
-  (function () {
-    document.getElementById('hint').textContent = `http://${location.host}/view`;
-  })();
+  document.getElementById('hint').textContent = `${location.origin}/view`;
 </script>
 </body>
 </html>

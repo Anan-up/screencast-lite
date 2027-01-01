@@ -107,8 +107,7 @@ const BASE = process.env.BASE_URL || 'http://localhost:8080';
   console.log('   当前仍 open 且未 close 的 ws 数 =', openNow,
               JSON.stringify(orphanCandidates.map(r => r.id)));
 
-  // 修复后：CLOSING 分支什么都不做，等旧 onclose 派发后走一次退避重连
-  //         → 应只新建 1 条，且最终只有 1 条 OPEN。
+  // 修复后：CLOSING 分支摘除旧回调并立即建连，最终只有 1 条 OPEN。
   // 缺陷时：会在 CLOSING 抢先 connect() 建 A，旧 onclose 又建 B
   //         → 新建 2 条，且 A 成为孤儿（open 且永不 close）。
   ok('2) 未产生孤儿连接（当前仅有 1 条 OPEN 的 ws）', openNow === 1,
@@ -122,6 +121,52 @@ const BASE = process.env.BASE_URL || 'http://localhost:8080';
   //   语义也更准确：CLOSING 分支应**恰好**新建一条新 ws。
   ok('4) CLOSING 分支恰好新建 1 条 ws（不多建、也未复用旧 socket）',
      totalCreated === 1, `totalCreated=${totalCreated}`);
+
+  // 同步控制断开事件和退避时钟，精确命中 CLOSED 等待期和 CONNECTING 窗口。
+  const races = await page.evaluate(() => {
+    const saved = { WebSocket, setTimeout, clearTimeout };
+    const pending = new Map();
+    let created = 0, timerId = 0;
+    window.WebSocket = class {
+      constructor() { this.readyState = 0; created++; }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose();
+      }
+    };
+    window.setTimeout = fn => { pending.set(++timerId, fn); return timerId; };
+    window.clearTimeout = id => pending.delete(id);
+    function run(action) {
+      created = 0;
+      const s = window.Cast.createSignal();
+      action(s);
+      const queued = pending.size;
+      for (const fn of pending.values()) fn();
+      pending.clear();
+      return { created, queued, state: s.state };
+    }
+    try {
+      return {
+        auto: run(s => s.socket.close()),
+        stop: run(s => { s.socket.close(); s.close(); }),
+        manual: run(s => { s.socket.close(); s.reconnectNow(); }),
+        connecting: run(s => s.reconnectNow()),
+        reentrant: run(s => {
+          s.on('close', () => s.reconnectNow());
+          s.socket.close();
+        }),
+      };
+    } finally {
+      Object.assign(window, saved);
+    }
+  });
+  const { auto, stop, manual, connecting, reentrant } = races;
+  ok('普通断线仍排程一次自动重连', auto.queued === 1 && auto.created === 2, JSON.stringify(auto));
+  ok('退避期间 close() 取消重连', stop.queued === 0 && stop.created === 1 && stop.state === 3, JSON.stringify(stop));
+  ok('退避期间手动重连取消旧定时器', manual.queued === 0 && manual.created === 2, JSON.stringify(manual));
+  ok('握手期间重连复用在途连接', connecting.created === 1 && connecting.state === 0, JSON.stringify(connecting));
+  ok('close 事件中手动重连不会重复排程', reentrant.queued === 0 && reentrant.created === 2, JSON.stringify(reentrant));
 
   ok('页面无未捕获异常', errs.length === 0, errs.join(' | '));
 

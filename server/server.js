@@ -16,8 +16,10 @@
  */
 
 const http = require('http');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const gzip = require('util').promisify(require('zlib').gzip);
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
@@ -67,10 +69,21 @@ const MIME = {
   '.woff2': 'font/woff2',
 };
 
-function serveStatic(req, res) {
+// 页面和脚本没有版本指纹。用文件元数据重新验证，部署后可立即切换到新版本。
+// 仅缓存小型文本资源的压缩结果。并发请求共享同一份压缩任务。
+const compressed = new Map();
+function acceptsGzip(header = '') {
+  return header.split(',').some(item => {
+    const [name, param] = item.trim().toLowerCase().split(/\s*;\s*/);
+    return name === 'gzip' && (!param || Number(param.replace(/^q=/, '')) > 0);
+  });
+}
+
+async function serveStatic(req, res) {
   let urlPath;
   try {
     urlPath = decodeURIComponent(req.url.split('?')[0]);
+    if (urlPath.includes('\0')) throw new URIError('Invalid path');
   } catch {
     // 畸形转义（如 GET /%）会让 decodeURIComponent 抛 URIError。
     // 本函数在同步 HTTP handler 链里被直接调用，异常若不被接住就会
@@ -90,20 +103,44 @@ function serveStatic(req, res) {
     return;
   }
 
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('404 Not Found');
-      return;
-    }
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return res.writeHead(404).end('404 Not Found');
     const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, {
+    const tag = `W/"${stat.size}-${stat.mtimeMs}"`;
+    const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
-    }).end(data);
-  });
+      'Cache-Control': 'no-cache',
+      'ETag': tag,
+      'Vary': 'Accept-Encoding',
+    };
+    const tags = (req.headers['if-none-match'] || '').split(/\s*,\s*/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && (tags.includes(tag) || tags.includes('*'))) {
+      return res.writeHead(304, headers).end();
+    }
+    let data;
+    if (['.html', '.js', '.css'].includes(ext) && stat.size <= 256 * 1024 &&
+        acceptsGzip(req.headers['accept-encoding'])) {
+      headers['Content-Encoding'] = 'gzip';
+      let cached = compressed.get(filePath);
+      if (cached?.tag !== tag) {
+        if (compressed.size >= 32) compressed.delete(compressed.keys().next().value);
+        cached = { tag, data: fs.promises.readFile(filePath).then(gzip) };
+        compressed.set(filePath, cached);
+      }
+      data = await cached.data;
+    } else {
+      data = await fs.promises.readFile(filePath);
+    }
+    headers['Content-Length'] = data.length;
+    res.writeHead(200, headers).end(data);
+  } catch {
+    compressed.delete(filePath);
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('404 Not Found');
+  }
 }
 
-/** 让浏览器在局域网里也能用 getUserMedia / getDisplayMedia（非安全上下文豁免） */
+/** 地址分类只用于局域网提示和跨域响应头，采集权限由浏览器决定。 */
 function isLocalAddress(addr) {
   if (!addr) return false;
   const a = addr.replace(/^::ffff:/, '');
@@ -114,9 +151,33 @@ function isLocalAddress(addr) {
   );
 }
 
+function lanAddresses() {
+  const addresses = new Set();
+  for (const nets of Object.values(os.networkInterfaces())) {
+    for (const net of nets || []) {
+      if ((net.family === 'IPv4' || net.family === 4) && !net.internal && isLocalAddress(net.address)) {
+        addresses.add(net.address);
+      }
+    }
+  }
+  return [...addresses];
+}
+
+// 仅在本机通过回环地址直接打开控制台时提供候选。外部域名和反代沿用页面地址。
+function isLocalConsole(req) {
+  const remote = req.socket.remoteAddress?.replace(/^::ffff:/, '');
+  if (remote !== '::1' && !remote?.startsWith('127.')) return false;
+  try {
+    const origin = new URL(req.headers.origin);
+    return origin.protocol === 'http:' && origin.host === req.headers.host &&
+      Number(origin.port || 80) === req.socket.localPort &&
+      /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(origin.hostname);
+  } catch {
+    return false;
+  }
+}
+
 const server = http.createServer((req, res) => {
-  // 让 localhost / 局域网 IP / .local 域名都被视为可信来源，
-  // 否则 Chrome 会拒绝 HTTP 下的屏幕采集 API
   const origin = req.headers.origin || '';
   const reqHost = (req.headers.host || '').split(':')[0];
   if (isLocalAddress(reqHost)) {
@@ -130,8 +191,7 @@ const server = http.createServer((req, res) => {
       'Cache-Control': 'no-store',
     }).end(JSON.stringify({
       turn,
-      // 前端据此判断是否可以用屏幕采集（非 HTTPS 时需要局域网豁免）
-      insecureOk: true,
+      insecureOk: true, // 旧版字段，不能授予屏幕采集权限
     }));
     return;
   }
@@ -151,6 +211,32 @@ const server = http.createServer((req, res) => {
 const rooms = new Map();
 const ROOM_TTL = 1000 * 60 * 60 * 6; // 6 小时无活动自动回收
 const MAX_VIEWERS = 8;
+// 单屏沿用 8 字节 ID。多屏格式为 @relay:N + N 个 8 字节 ID + 一份 WebM。
+// 只向当前房间里列出的设备转发，同一设备最多收到一份。
+function forwardRelay(room, buf) {
+  if (buf.length <= RELAY_ID_LEN || buf.length > RELAY_FRAME_MAX) return;
+  const prefix = buf.toString('utf8', 0, RELAY_ID_LEN);
+  let offset = RELAY_ID_LEN;
+  let targets;
+  if (prefix.startsWith('@relay:')) {
+    const count = Number(prefix[7]);
+    if (!Number.isInteger(count) || count < 2 || count > MAX_VIEWERS) return;
+    offset += count * RELAY_ID_LEN;
+    if (buf.length <= offset) return;
+    targets = new Set();
+    for (let i = RELAY_ID_LEN; i < offset; i += RELAY_ID_LEN) {
+      targets.add(buf.toString('utf8', i, i + RELAY_ID_LEN));
+    }
+  }
+  const payload = buf.subarray(offset);
+  for (const v of room.viewers) {
+    if (v.readyState !== v.OPEN) continue;
+    if (targets ? !targets.has(v.viewerId) : v.viewerId !== prefix.trim()) continue;
+    v.send(payload, { binary: true });
+    v.lastBytes = (v.lastBytes || 0) + payload.length;
+  }
+}
+
 // 主机信令抖动后的优雅重连窗口：窗口内房间不销毁，大屏保持"等待恢复"，
 // 主机用同一房间码重连即无缝接回；超时才真正 destroyRoom。
 const HOST_AWAY_GRACE_MS = 15000;
@@ -242,10 +328,16 @@ setInterval(() => {
 const wss = new WebSocketServer({ server, maxPayload: 20 * 1024 * 1024 });
 
 wss.on('connection', (ws, req) => {
+  ws.localConsole = isLocalConsole(req);
   ws.isAlive = true;
   ws.roomCode = null;
   ws.role = null;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('pong', () => {
+    ws.isAlive = true;
+    // P2P 直播不经过服务器，活跃房间也可能数小时没有新的加入事件。
+    const room = rooms.get(ws.roomCode);
+    if (room?.host === ws) room.lastActive = Date.now();
+  });
 
   const remoteIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
     .toString().split(',')[0].trim().replace(/^::ffff:/, '');
@@ -253,7 +345,7 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (data, isBinary) => {
     // ---- 二进制帧：中继转发通道 ----
-    // 主机 -> 观看端的分片带 8 字节 viewerId 前缀，必须定向转发。
+    // 主机 -> 观看端的分片携带目标 viewerId，必须定向转发。
     // 若广播给全房间，处于 P2P 模式的观看端会不断堆积无人消费的分片（内存泄漏）。
     if (isBinary) {
       // 已被替换的旧连接：二进制帧同样要丢弃。
@@ -262,23 +354,9 @@ wss.on('connection', (ws, req) => {
       if (ws.role === 'replaced') return;
       const room = rooms.get(ws.roomCode);
       if (!room) return;
-      if (ws.role === 'host') {
-        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-        if (buf.length <= RELAY_ID_LEN) return;
-        if (buf.length > RELAY_FRAME_MAX) {
-          console.warn(`[中继] 丢弃超限分片：${buf.length} 字节 > ${RELAY_FRAME_MAX}（来源 ${ws.remoteIp}）`);
-          return;
-        }
-        const targetId = buf.subarray(0, RELAY_ID_LEN).toString('utf8').trim();
-        const payload = buf.subarray(RELAY_ID_LEN);
-        for (const v of room.viewers) {
-          if (v.viewerId === targetId && v.readyState === v.OPEN) {
-            v.send(payload, { binary: true });
-            v.lastBytes = (v.lastBytes || 0) + payload.length;
-            break;
-          }
-        }
-      } else if (room.host && room.host.readyState === room.host.OPEN) {
+      if (ws.role === 'host' && room.host === ws) {
+        forwardRelay(room, Buffer.isBuffer(data) ? data : Buffer.from(data));
+      } else if (ws.role === 'viewer' && room.host && room.host.readyState === room.host.OPEN) {
         // 观看端 -> 主机：单播，无需前缀
         room.host.send(data, { binary: true });
       }
@@ -287,6 +365,7 @@ wss.on('connection', (ws, req) => {
 
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
     handleSignal(ws, msg);
   });
 
@@ -404,6 +483,8 @@ function handleSignal(ws, msg) {
         type: 'created',
         code,
         lanUrl: msg.lanOrigin || '',
+        relayGroup: true,
+        lanAddresses: ws.localConsole && (HOST === '0.0.0.0' || HOST === '::') ? lanAddresses() : [],
         reused: reusedNow,
         turn: makeTurnCredential(),
       });
@@ -630,13 +711,8 @@ setInterval(() => {
 
 // ---------- 启动 ----------
 server.listen(PORT, HOST, () => {
-  const nets = require('os').networkInterfaces();
-  const lan = [];
-  for (const name of Object.keys(nets)) {
-    for (const net of nets[name] || []) {
-      if (net.family === 'IPv4' && !net.internal) lan.push(net.address);
-    }
-  }
+  const lan = HOST === '0.0.0.0' || HOST === '::' ? lanAddresses()
+    : (isLocalAddress(HOST) && !/^(?:localhost|127\.|::1)/.test(HOST) ? [HOST] : []);
   console.log('');
   console.log('  ╭──────────────────────────────────────────────╮');
   console.log('  │  极简投屏 · 服务已启动                       │');
@@ -647,7 +723,7 @@ server.listen(PORT, HOST, () => {
   for (const ip of lan) {
     console.log(`  局域网大屏   http://${ip}:${PORT}/view`);
   }
-  if (lan.length === 0) console.log('  （未检测到局域网 IP）');
+  if (lan.length === 0) console.log('  （暂无可用的局域网 IPv4 地址）');
   console.log('');
   if (TURN_URL) {
     console.log(`  TURN 中转    ${TURN_URL}（已启用，凭据动态签发）`);

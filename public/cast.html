@@ -164,6 +164,9 @@
     color: var(--ink-2);
     word-break: break-all;
   }
+  .qr-cap select.mini { margin: 0 auto 8px; max-width: 100%; }
+  .qr-cap select.mini:not([hidden]) { display: block; }
+  .qr-cap select.mini[hidden] { display: none; }
 
   /* 观众列表 */
   .viewers { max-height: 210px; overflow-y: auto; }
@@ -174,8 +177,9 @@
     font-size: 13px;
   }
   .viewer-row:last-child { border-bottom: 0; }
-  .viewer-row .name { font-weight: 500; }
-  .viewer-row .meta { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .viewer-row .name { font-weight: 500; white-space: nowrap; }
+  .viewer-row .meta { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 8px; }
+  .viewer-row .mono { overflow-wrap: anywhere; text-align: right; }
   .empty-row {
     padding: 22px 16px;
     text-align: center;
@@ -379,7 +383,8 @@
       <div class="panel-head">扫码直达大屏</div>
       <div class="qr-wrap"><canvas id="qrCanvas" width="196" height="196"></canvas></div>
       <div class="qr-cap">
-        手机扫一扫，自动进入接收端并填好房间码<br>
+        <select class="mini" id="qrAddress" aria-label="手机可访问的局域网地址" hidden></select>
+        <span id="qrHint"></span><br>
         <code id="qrUrl">—</code>
       </div>
     </div>
@@ -393,6 +398,16 @@
       <div class="viewers" id="viewerList">
         <div class="empty-row">还没有设备接入</div>
       </div>
+      <template id="viewerTemplate">
+        <div class="viewer-row">
+          <span class="dot" style="width:6px;height:6px"></span>
+          <span class="name"></span>
+          <span class="meta">
+            <span class="tiny muted mono"></span>
+            <span class="tag" style="height:21px;padding:0 8px;font-size:11.5px"></span>
+          </span>
+        </div>
+      </template>
     </div>
 
     <!-- 参数 -->
@@ -464,9 +479,11 @@
     recTag: $('#recTag'),
     stRes: $('#stRes'), stFps: $('#stFps'), stBit: $('#stBit'), stTime: $('#stTime'),
     viewerList: $('#viewerList'), viewerCount: $('#viewerCount'),
+    viewerTemplate: $('#viewerTemplate'), emptyRow: $('#viewerList .empty-row'),
     selQuality: $('#selQuality'), selFps: $('#selFps'), swAudio: $('#swAudio'),
     modeTag: $('#modeTag'),
     qrPanel: $('#qrPanel'), qrCanvas: $('#qrCanvas'), qrUrl: $('#qrUrl'),
+    qrAddress: $('#qrAddress'), qrHint: $('#qrHint'),
     toast: $('#toast'),
   };
 
@@ -536,7 +553,7 @@
   let statTimer = null;
   let lastBytes = 0;
   let lastBytesTime = 0;
-  const viewerMap = new Map(); // viewerId -> { ip, mode, status }
+  const viewerMap = new Map(); // viewerId -> 设备状态及对应行的 DOM 引用
 
   // 本页固定的房间码：停止后重新开播仍沿用同一个码，
   // 这样大屏无需重新输入即可自动接回
@@ -666,7 +683,6 @@
       viewerMap.clear();
       try { host.reset(); } catch (e) { console.error('[发送端] reset 失败', e); }
       renderViewers();
-      updateModeTag();
     });
 
     // 重连期间保持"房间被接管"的语境，不要用中性/暗示网络的"重连中 (n)"覆盖它：
@@ -682,9 +698,10 @@
       roomCode = m.code;
       rememberCode(m.code);
       host.setTurn(m.turn);
+      host.setRelayGroup?.(m.relayGroup === true);
       renderRoom();
       log('房间已创建', m.code);
-      buildQr();
+      configureQr(m.lanAddresses);
       // 复用了原房间码 ⇒ 说明刚才是信令抖动而非真正停止，大屏此时多半
       // 还停在"发送端连接波动，正在恢复…"的提示上。发一条 host-return
       // 把它撤掉，大屏即可无感续播（房间没销毁过，观看端连接都还在）。
@@ -704,7 +721,10 @@
       //  - m.rejoined：服务端在 create(reused) 后补发的清单，
       //    此时 viewerMap 已被 close 清空，has() 一定为 false
       const isRejoin = m.rejoined || viewerMap.has(m.viewerId);
-      viewerMap.set(m.viewerId, { ip: m.ip, mode: 'connecting', status: {}, sameLan: m.sameLan });
+      const v = viewerMap.get(m.viewerId) || createViewerRow();
+      v.ip = typeof m.ip === 'string' ? m.ip : '';
+      viewerMap.set(m.viewerId, v);
+      renderViewerMode(v, 'connecting');
       renderViewers();
       // addViewer 内部对已存在的 id 会先 removeViewer 再重建，安全
       host.addViewer(m.viewerId);
@@ -720,10 +740,11 @@
       // 先喂给传输层（链路存活判定的权威依据），再更新 UI
       host.onViewerStatus(m);
       const v = viewerMap.get(m.viewerId);
-      if (v) { v.status = { ...v.status, ...omitId(m) }; renderViewers(); }
+      if (v && v.status) renderViewerStatus(v, m);
     });
 
     signal.on('viewer-left', (m) => {
+      viewerMap.get(m.viewerId)?.row.remove();
       viewerMap.delete(m.viewerId);
       host.removeViewer(m.viewerId);
       renderViewers();
@@ -767,25 +788,21 @@
       // 去重：连接瞬间会先发一个中性态 p2p-pending，随后 detectPathAsync
       // 用真实候选对修正成最终模式，handler 因此可能被调用两次。
       const v = viewerMap.get(viewerId);
-      if (v && v.mode === mode) return;
-      if (v) { v.mode = mode; renderViewers(); }
+      if (!v || v.mode === mode) return;
+      renderViewerMode(v, mode);
       updateModeTag();
       log('P2P 已连通', viewerId, mode);
     });
 
     host.on('peer-mode', ({ viewerId, mode, reason }) => {
       const v = viewerMap.get(viewerId);
-      if (v) { v.mode = mode; v.reason = reason; renderViewers(); }
+      if (!v) return;
+      renderViewerMode(v, mode);
       updateModeTag();
       if (mode === 'relay') log('已切中继', viewerId, reason);
     });
 
     host.on('peer-creating', () => {});
-  }
-
-  function omitId(o) {
-    const { viewerId, type, ...rest } = o;
-    return rest;
   }
 
   function createRoom(forceNew) {
@@ -821,65 +838,113 @@
     el.btnNewCode.disabled = !roomCode;
   }
 
+  function createViewerRow() {
+    const row = el.viewerTemplate.content.firstElementChild.cloneNode(true);
+    el.emptyRow.remove();
+    el.viewerList.append(row);
+    return {
+      row, name: $('.name', row), dot: $('.dot', row),
+      metrics: $('.mono', row), tag: $('.tag', row),
+    };
+  }
+
+  // 每两秒一次的上报只改本行。只保留用于显示的字段，远端数据一律按文本处理。
+  function renderViewerStatus(v, report) {
+    const status = v.status;
+    if ('res' in report) status.res = typeof report.res === 'string' ? report.res.slice(0, 40) : '';
+    for (const key of ['fps', 'rtt']) {
+      if (key in report) {
+        const n = report[key];
+        status[key] = Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+      }
+    }
+    const bits = [];
+    if (status.res) bits.push(status.res);
+    if (status.fps != null) bits.push(status.fps + 'fps');
+    if (status.rtt != null) bits.push(status.rtt + 'ms');
+    const text = bits.join(' · ') || v.ip;
+    if (v.metrics.textContent !== text) v.metrics.textContent = text;
+  }
+
+  function renderViewerMode(v, mode) {
+    v.mode = mode;
+    // 新协商不沿用旧读数。切中转或失败后只显示设备地址，忽略迟到的 P2P 上报。
+    if (mode === 'connecting' || mode === 'relay' || mode === 'relay-blob' || mode === 'failed') {
+      v.status = mode === 'connecting' ? {} : null;
+      v.metrics.textContent = v.ip;
+    }
+    const g = gradePath(mode, v.status);
+    v.dot.className = 'dot ' + g.tone;
+    v.tag.textContent = g.label;
+  }
+
+  // 仅设备加入、离开或清空时重排编号。
   function renderViewers() {
     el.viewerCount.textContent = String(viewerMap.size);
-    if (viewerMap.size === 0) {
-      el.viewerList.innerHTML = '<div class="empty-row">还没有设备接入</div>';
-      return;
-    }
-    const rows = [];
+    if (viewerMap.size === 0) el.viewerList.replaceChildren(el.emptyRow);
     let i = 1;
-    for (const [id, v] of viewerMap) {
-      const g = gradePath(v.mode, v.status);
-      const bits = [];
-      if (v.status.res) bits.push(v.status.res);
-      if (v.status.fps) bits.push(v.status.fps + 'fps');
-      if (v.status.rtt != null) bits.push(v.status.rtt + 'ms');
-      rows.push(`
-        <div class="viewer-row">
-          <span class="dot ${g.tone}" style="width:6px;height:6px"></span>
-          <span class="name">大屏 ${i}</span>
-          <span class="meta">
-            <span class="tiny muted mono">${bits.join(' · ') || v.ip || ''}</span>
-            <span class="tag" style="height:21px;padding:0 8px;font-size:11.5px">${g.label}</span>
-          </span>
-        </div>`);
-      i++;
+    for (const v of viewerMap.values()) {
+      const name = '大屏 ' + i++;
+      if (v.name.textContent !== name) v.name.textContent = name;
     }
-    el.viewerList.innerHTML = rows.join('');
+    updateModeTag();
   }
 
   function updateModeTag() {
-    let hasRelay = false, hasP2p = false, hasConnecting = false;
-    for (const [, v] of viewerMap) {
-      // p2p-relay 也是"走了 TURN 中转的 P2P"——gradePath() 明确把它标为
-      // 「TURN 中转」/ tone: warn。早期它落进 else 分支被聚合成"P2P 直连"，
-      // 与单条链路的标签自相矛盾。
-      if (v.mode === 'relay' || v.mode === 'relay-blob' || v.mode === 'p2p-relay') hasRelay = true;
-      else if (v.mode === 'connecting') hasConnecting = true;
-      else hasP2p = true;
-    }
-    if (viewerMap.size === 0) { el.modeTag.textContent = '待接入'; return; }
-    if (hasRelay && !hasP2p) el.modeTag.textContent = '服务器中转';
-    else if (hasRelay && hasP2p) el.modeTag.textContent = '混合链路';
-    else if (hasP2p) el.modeTag.textContent = 'P2P 直连';
-    else if (hasConnecting) el.modeTag.textContent = '协商中';
+    const modes = new Set(Array.from(viewerMap.values(), v => v.mode));
+    const direct = modes.has('p2p-host') || modes.has('p2p-srflx') || modes.has('p2p-prflx');
+    const turn = modes.has('p2p-relay');
+    const relay = modes.has('relay') || modes.has('relay-blob');
+    if (!modes.size) el.modeTag.textContent = '待接入';
+    else if (direct && (relay || turn)) el.modeTag.textContent = '混合链路';
+    else if (direct) el.modeTag.textContent = 'P2P 直连';
+    else if (relay) el.modeTag.textContent = '服务器中转';
+    else if (turn) el.modeTag.textContent = 'TURN 中转';
+    else if (modes.has('p2p-pending')) el.modeTag.textContent = '直连确认中';
+    else if (modes.has('connecting')) el.modeTag.textContent = '协商中';
+    else el.modeTag.textContent = '链路异常';
   }
 
   // ---------------- 二维码 ----------------
+  const localConsole = /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname);
+
+  function configureQr(addresses) {
+    const previous = el.qrAddress.value;
+    el.qrAddress.replaceChildren();
+    if (localConsole && Array.isArray(addresses)) {
+      for (const ip of addresses) {
+        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+          el.qrAddress.add(new Option(ip, ip, false, ip === previous));
+        }
+      }
+    }
+    el.qrAddress.hidden = el.qrAddress.length < 2;
+    buildQr();
+  }
+
+  el.qrAddress.addEventListener('change', buildQr);
+
   function buildQr() {
     if (!roomCode) { el.qrPanel.style.display = 'none'; return; }
-    const url = `${location.origin}/view?r=${roomCode}`;
-    el.qrUrl.textContent = url;
-    const cv = QR.toCanvas(url, 196);
-    if (!cv) { el.qrPanel.style.display = 'none'; return; }
+    const link = new URL('/view', location.origin);
+    link.searchParams.set('r', roomCode);
+    if (el.qrAddress.value) link.hostname = el.qrAddress.value;
+    el.qrUrl.textContent = link.href;
+    const localOnly = localConsole && !el.qrAddress.value;
+    const cv = localOnly ? null : QR.toCanvas(link.href, 196);
+    el.qrPanel.style.display = '';
+    el.qrCanvas.parentElement.classList.toggle('hidden', !cv);
+    el.qrPanel.querySelector('.panel-head').textContent = cv ? '扫码直达大屏' : '接收端地址';
+    el.qrHint.textContent = localOnly ? '未检测到可分享的局域网地址，以下链接仅本机可用'
+      : !cv ? '请在接收设备上打开下方链接'
+      : localConsole ? '手机连入同一局域网后扫码即可加入' : '手机扫码即可加入';
+    if (!cv) return;
     const target = el.qrCanvas;
     target.width = cv.width; target.height = cv.height;
     target.style.width = '196px'; target.style.height = '196px';
     const ctx = target.getContext('2d');
     ctx.clearRect(0, 0, target.width, target.height);
     ctx.drawImage(cv, 0, 0);
-    el.qrPanel.style.display = '';
   }
 
   // ---------------- 开始投屏 ----------------
@@ -989,7 +1054,6 @@
     renderRoom();
     viewerMap.clear();
     renderViewers();
-    updateModeTag();
     el.qrPanel.style.display = 'none';
 
     // 重置统计
@@ -1122,7 +1186,6 @@
     // 而这里换码后还要用同一条流继续投屏。
     try { host && host.reset(); } catch (e) { console.error('[发送端] reset 失败', e); }
     renderViewers();
-    updateModeTag();
     roomCode = null;
     creatingRoom = false;
     preferredCode = null;
@@ -1176,7 +1239,6 @@
   initSignal();
   renderRoom();
   renderViewers();
-  updateModeTag();
 })();
 </script>
 </body>

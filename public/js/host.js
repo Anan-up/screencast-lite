@@ -41,100 +41,120 @@
     const RELAY_FALLBACK_MS = 6500;
     const DISCONNECT_GRACE_MS = 3000;   // disconnected 是可恢复瞬时态，给宽限期
 
-  /**
-   * 给中继分片加上 8 字节 viewerId 前缀。
-   * 服务端据此定向转发——否则会把某个观看端的分片广播给房间里所有人，
-   * 导致非中继端队列无限堆积（内存泄漏）以及跨端分片串流。
-   */
-  const RELAY_ID_LEN = 8;
-  const idEncoder = new TextEncoder();
-  function frame(viewerId, buf) {
-    const id = String(viewerId || '').slice(0, RELAY_ID_LEN).padEnd(RELAY_ID_LEN, ' ');
-    const out = new Uint8Array(RELAY_ID_LEN + buf.byteLength);
-    out.set(idEncoder.encode(id), 0);
-    out.set(new Uint8Array(buf), RELAY_ID_LEN);
-    return out.buffer;
-  }
+    // ---- 共享中继编码器 ----
+    const RELAY_ID_LEN = 8;
+    const RELAY_FRAME_MAX = 1024 * 1024; // 含目标 ID，与 server.js 保持一致
+    const relayViewers = new Set();
+    let relayGroup = false;
+    let sharedRecorder = null;
+    let sentChunks = false;
 
-  // ---- 共享中继编码器 ----
-  // 绝不能给每个中继观看端各建一个 MediaRecorder：8 块大屏同时降级就是
-  // 8 个 VP8/VP9 编码器并行跑同一条 MediaStream，中低端笔记本 CPU 直接打爆。
-  // 正确做法是只跑一个编码器，同一份 WebM 分片按 viewerId 加前缀后分别下发。
-  let sharedRecorder = null;
-  let sharedMime = null;
-  const relayViewers = new Set();   // 当前处于中继态的 viewerId
+    // Blob 直接进入 WebSocket 发送队列，避免逐屏复制整个分片和异步读取乱序。
+    // 后台节流可能让 MediaRecorder 一次吐出多秒数据，分拆后仍按原顺序拼接。
+    function sendChunk(header, data) {
+      const limit = RELAY_FRAME_MAX - header.length; // header 只含 ASCII
+      for (let i = 0; i < data.size; i += limit) {
+        signal.sendBinary(new Blob([header, data.slice(i, i + limit)]));
+      }
+    }
 
-  function ensureSharedRecorder() {
-    if (sharedRecorder) return sharedMime;
-    const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-      .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
-    if (!mime) { const e = new Error('unsupported-mime'); e.code = 'unsupported-mime'; throw e; }
-    sharedMime = mime;
-    // 用**引用比较**而不是模块级布尔标记来判定"这个回调属于当前活跃的
-    // 编码器吗"。原因：MediaRecorder.stop() 是异步的，会再触发一次
-    // ondataavailable 尾包。若用全局布尔，会出现这种串台：
-    //   停 A（标记=true）→ 起 B（标记复位=false）→ A 的尾包姗姗来迟
-    //   → 读到 false，被误发给 B 当前的 viewer 集合。跨编码器的分片
-    //   时间戳对不上，接收端解码器直接报错。
-    // 引用比较天然免疫：A 的尾包发现 sharedRecorder 已不是自己，直接短路。
-    const thisRec = new MediaRecorder(stream, {
-      mimeType: mime,
-      videoBitsPerSecond: 2_500_000,
-    });
-    sharedRecorder = thisRec;
-    thisRec.ondataavailable = (e) => {
-      if (sharedRecorder !== thisRec) return;        // 已被替换/停用
-      if (!e.data || e.data.size === 0) return;
-      if (relayViewers.size === 0) return;
-      e.data.arrayBuffer().then((buf) => {
-        if (sharedRecorder !== thisRec) return;      // 异步等待期间已被替换
-        // 同一份数据，按各中继端 viewerId 加不同前缀
-        for (const vid of relayViewers) {
-          if (peers.has(vid)) signal.sendBinary(frame(vid, buf));
-        }
+    function sendRelayData(data) {
+      const ids = [...relayViewers].map(id => id.slice(0, RELAY_ID_LEN).padEnd(RELAY_ID_LEN, ' '));
+      if (relayGroup && ids.length > 1) {
+        sendChunk(`@relay:${ids.length}` + ids.join(''), data);
+      } else {
+        // 旧服务端或单台接收端沿用原有 8 字节前缀。
+        for (const id of ids) sendChunk(id, data);
+      }
+    }
+
+    function failRelay(viewerId, reason) {
+      const entry = peers.get(viewerId);
+      if (!entry) return;
+      entry.mode = 'failed';
+      entry.relayActive = false;
+      relayViewers.delete(viewerId);
+      stopSharedRecorderIfIdle();
+      bus.emit('peer-mode', { viewerId, mode: 'failed', reason });
+      signal.send({ type: 'relay-failed', viewerId, reason });
+      bus.emit('relay-unsupported', { viewerId, reason });
+    }
+
+    function startSharedRecorder() {
+      const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+        .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+      if (!mime) throw new Error('unsupported-mime');
+      const recorder = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: 2_500_000,
       });
-    };
-    thisRec.onerror = () => bus.emit('relay-error', { viewerId: null });
-    thisRec.start(120);   // 每 120ms 一片，保证可用延迟
-    return mime;
-  }
+      recorder.ondataavailable = (e) => {
+        if (sharedRecorder !== recorder || !e.data?.size || !relayViewers.size) return;
+        sentChunks = true;
+        sendRelayData(e.data);
+      };
+      recorder.onerror = () => {
+        if (sharedRecorder !== recorder) return;
+        retireSharedRecorder();
+        for (const id of [...relayViewers]) failRelay(id, 'recorder-error');
+        bus.emit('relay-error', { viewerId: null });
+      };
+      // 先确认新编码器能启动，启动失败时原有接收端继续使用旧编码器。
+      recorder.start(120);
+      retireSharedRecorder();
+      sharedRecorder = recorder;
+      return mime;
+    }
 
-  function stopSharedRecorderIfIdle() {
-    if (relayViewers.size > 0 || !sharedRecorder) return;
-    retireSharedRecorder();
-  }
+    function stopSharedRecorderIfIdle() {
+      if (!relayViewers.size) retireSharedRecorder();
+    }
 
-  /**
-   * 停用共享编码器并丢弃引用。
-   *
-   * 顺序很关键：**先置 null 再 stop()**。stop() 是异步的，先置 null 后，
-   * 旧 recorder 的尾包回调一进来就会命中 `sharedRecorder !== thisRec`
-   * 而短路——无论此刻新的 recorder 是否已经建立，旧数据都发不出去。
-   */
-  function retireSharedRecorder() {
-    if (!sharedRecorder) return;
-    const rec = sharedRecorder;
-    sharedRecorder = null;
-    sharedMime = null;
-    try { if (rec.state !== 'inactive') rec.stop(); } catch {}
-  }
+    function retireSharedRecorder() {
+      const recorder = sharedRecorder;
+      sharedRecorder = null;
+      sentChunks = false;
+      // stop() 异步派发的尾包由上面的实例比较过滤。
+      try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch {}
+    }
 
     function setStream(s) { stream = s; }
 
-    // 发送端"暂停推送"开关（cast.html 的 togglePause 驱动）。
-    //
-    // 为什么看门狗需要知道：暂停的实现是 `track.enabled = false`，视频轨停发
-    // 新帧，接收端 framesDecoded 停止增长。而 view.html 的 viewer-status 是
-    // **独立于暂停**的定时上报（PC 仍然 connected），所以 lastReport 持续刷新、
-    // 不会被 REPORT_STALE_MS 那道豁免拦住。于是 15 秒后看门狗必然判定
-    // "接收端长时间未解码到画面"→ enableRelay 强制切中继，且中继**不可逆**。
-    // 用户只是暂停了一会儿，却永久损失了 P2P 直连（延迟 + 服务器带宽）。
-    //
-    // 用显式开关而不是让 host 去读 track.enabled：后者要遍历所有轨道且语义
-    // 含糊（某条 track 被别的路径停掉时会误判）。暂停是**明确的 UI 意图**，
-    // 就由 UI 明确告诉传输层。
+    const REPORT_GAP_MS = 6000; // 大屏每 2 秒回报一次
+    const STALL_MS = 15000;
     let pausedByUser = false;
-    function setPaused(p) { pausedByUser = !!p; }
+
+    function setPaused(paused) {
+      if (pausedByUser === !!paused) return;
+      pausedByUser = !!paused;
+      for (const entry of peers.values()) {
+        if (entry.liveness) entry.liveness.stalledSince = entry.liveness.lastReport = 0;
+      }
+    }
+
+    // 只用实际报告覆盖的时长判定停滞。后台节流导致报告消失时，
+    // 壁钟继续走，但没有新的解码证据，不能把健康的 P2P 切成中继。
+    function checkLiveness(viewerId, entry, decoded) {
+      const state = entry.liveness;
+      if (pausedByUser || entry.pc?.connectionState !== 'connected' ||
+          !Number.isSafeInteger(decoded) || decoded < 0) {
+        state.stalledSince = state.lastReport = 0;
+        return;
+      }
+      const now = Date.now();
+      const gap = now - state.lastReport;
+      state.decodedGrew = state.lastDecoded >= 0 && decoded > state.lastDecoded;
+      if (!state.lastReport || gap < 0 || gap > REPORT_GAP_MS || decoded !== state.lastDecoded) {
+        state.stalledSince = 0;
+      } else if (!state.stalledSince) {
+        state.stalledSince = state.lastReport;
+      }
+      state.lastDecoded = decoded;
+      state.lastReport = now;
+      if (state.stalledSince && now - state.stalledSince >= STALL_MS) {
+        enableRelay(viewerId, '接收端长时间未解码到画面');
+      }
+    }
 
     /**
      * 移除一个观看端并释放其全部资源。
@@ -158,7 +178,6 @@
       if (!entry) return;
       clearTimeout(entry.fallbackTimer);
       clearTimeout(entry.disconnectTimer);
-      clearInterval(entry.watchdog);
       try { entry.pc && entry.pc.close(); } catch {}
       peers.delete(viewerId);
       bus.emit('peer-removed', { viewerId });
@@ -187,7 +206,7 @@
       // 漏网概率确实比 addViewer 那条低（removeViewer 里的 pc.close() 会把
       // connectionState 推到 'closed' 而非 'failed'，而下面的分支只认 'failed'），
       // 但既然已经建立了"代际校验"的心智模型，就全处统一，不留例外。
-      const stalePc = () => peers.get(viewerId) !== entry;
+      const stalePc = () => peers.get(viewerId) !== entry || entry.pc !== pc;
 
       // 添加轨道
       // 编码参数取**当前**用户选择（每次建连都重新读，晚到的大屏也能吃到正确档位）。
@@ -205,7 +224,7 @@
       }
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (!stalePc() && e.candidate) {
           signal.send({ type: 'ice', viewerId, candidate: e.candidate.toJSON() });
         }
       };
@@ -213,6 +232,9 @@
       pc.onconnectionstatechange = () => {
         if (stalePc()) return;   // 旧代 pc 的状态变化不得落到新 entry 上
         const st = pc.connectionState;
+        if (st !== 'connected') {
+          entry.liveness.stalledSince = entry.liveness.lastReport = 0;
+        }
         bus.emit('peer-state', { viewerId, state: st, mode: entry.mode });
         if (st === 'connected') {
           clearTimeout(entry.fallbackTimer);
@@ -272,91 +294,19 @@
         }
       };
 
-      // ---- 链路存活看门狗 ----
-      // 设计要点：不能只看发送端 framesEncoded / bytesSent —— 采集静止桌面时
-      // 编码器可能长时间不出任何数据，那样会把健康的低延迟 P2P 连接误判为失效。
-      //
-      // 权威信号来自接收端：它定期回报 stats.framesDecoded（真实解出的帧数）。
-      // 只有在"接收端仍在回报、且连续多轮解码帧数不增长"时才判定链路真的死了。
-      //
-      // ⚠️ 两个必须同时成立的守卫，缺一不可：
-      //   1) 静止画面下 framesDecoded 本来就不涨 → 阈值放宽到 15 秒；
-      //   2) 观看端切到后台后被 Chrome/Safari 节流到分钟级 → **报告停止**。
-      //      此时 decodedGrew 会永久定格在上一次取值。若恰好定格为 false，
-      //      stalledSince 就会一路累积、15 秒后误杀健康 P2P。
-      //      所以必须用 lastReport 判断"报告是否还在来"：报告停了就**跳过本轮，
-      //      既不累计也不触发**（注意：是"没报告就不判"，不是"没报告就降级"）。
-      // 真实掉线由 pc.connectionState / iceConnectionState 变更直接覆盖。
-      const REPORT_STALE_MS = 30000;
-      entry.liveness = {
-        lastDecoded: -1,
-        lastReport: 0,
-        stalledSince: 0,
-        // 必须显式初始化：onViewerStatus 会写它，但看门狗可能先于第一次
-        // 回报读到它。留 undefined 会让 `if (L.decodedGrew)` 走进 else 分支，
-        // 在毫无依据的情况下开始累计 stalledSince（当前该顺序恰好不会发生，
-        // 但依赖"回调时序"是脆弱写法）。
-        decodedGrew: false,
-      };
-      entry.watchdog = setInterval(() => {
-        if (entry.mode === 'relay' || entry.mode === 'failed') {
-          clearInterval(entry.watchdog);
-          return;
-        }
-        if (!entry.pc || entry.pc.connectionState !== 'connected') {
-          entry.liveness.stalledSince = 0;
-          return;
-        }
-        const L = entry.liveness;
-
-        // 用户主动暂停（见 setPaused）：解码帧数必然不增长，这是**预期行为**
-        // 而非链路故障。跳过本轮并清掉累计起点 —— 若不清，暂停 15 秒后
-        // 恢复推送时 stalledSince 已是个很旧的时刻，下一次判定会立刻触发。
-        if (pausedByUser) {
-          L.stalledSince = 0;
-          return;
-        }
-
-        // 接收端还没回报过（刚连上），继续等待
-        if (L.lastDecoded < 0) return;
-
-        // 报告被节流 / 中断：无法判断是否停滞 —— 跳过本轮，不累计也不触发
-        if (Date.now() - L.lastReport > REPORT_STALE_MS) {
-          L.stalledSince = 0;
-          return;
-        }
-
-        if (L.decodedGrew) {
-          L.stalledSince = 0;                       // 接收端仍在解码 => 健康
-        } else {
-          if (!L.stalledSince) L.stalledSince = Date.now();
-          // 静止画面下解码帧数也会停止增长，因此阈值放宽到 15 秒
-          if (Date.now() - L.stalledSince > 15000) {
-            // 代际校验：这个 interval 可能挂着时 entry 已被并发的 addViewer 顶掉。
-            // 旧代的 watchdog 去 enableRelay 会误切新连接；而 clearInterval 用的
-            // 是**旧** entry.watchdog，也清不掉新一代的定时器，会留下一个
-            // 永远指向已废弃 entry 的 interval（每 1.5s 空转一次）。
-            // 必须先清掉**自己**这个 interval，再判断是否还要降级。
-            clearInterval(entry.watchdog);
-            if (peers.get(viewerId) !== entry) return;
-            enableRelay(viewerId, '接收端长时间未解码到画面');
-          }
-        }
-      }, 1500);
-
+      entry.liveness = { lastDecoded: -1, lastReport: 0, stalledSince: 0, decodedGrew: false };
       return pc;
     }
 
     /**
      * 开启这条观看端的中继：把画面经 WebSocket 二进制帧推给服务端。
-     * 编码器是所有中继端共享的（见 ensureSharedRecorder），这里只登记成员。
+     * 共享编码器只给已降级的观看端推送。
      */
     async function enableRelay(viewerId, reason) {
       const entry = peers.get(viewerId);
       if (!entry || entry.mode === 'relay' || entry.mode === 'failed') return;
 
       // 先把 pc 拆掉：中继不再需要它
-      clearInterval(entry.watchdog);
       clearTimeout(entry.fallbackTimer);
       clearTimeout(entry.disconnectTimer);
       entry.disconnectTimer = null;
@@ -364,48 +314,28 @@
       try { entry.pc && entry.pc.close(); } catch {}
       entry.pc = null;
 
-      // 失败时必须落到 'failed' 而不是停在 'relay'：
-      // 停在 'relay' 会让发送端 UI 误标"服务器中转"（实际一个分片都没发），
-      // 而且上面的 === 'relay' 判重会让这条链路再也没法重试。
-      const fail = (r) => {
-        entry.mode = 'failed';
-        relayViewers.delete(viewerId);
-        stopSharedRecorderIfIdle();
-        bus.emit('peer-mode', { viewerId, mode: 'failed', reason: r });
-        signal.send({ type: 'relay-failed', viewerId, reason: r });
-        bus.emit('relay-unsupported', { viewerId, reason: r });
-      };
-
-      // stream 已失效（用户中途停止了采集）时也必须回信，否则观看端
-      // 只知道 connectionState 变 failed，永远等不到 relay-begin，
-      // 会一直卡在"直连失败，尝试切换链路…"
-      if (!stream || stream.getVideoTracks().every((t) => t.readyState === 'ended')) {
-        fail('stream-gone');
+      if (!stream || stream.getVideoTracks().every(t => t.readyState === 'ended')) {
+        failRelay(viewerId, 'stream-gone');
         return;
       }
 
+      // 已发出 WebM 首片后才加入的屏幕缺少初始化段，不能直接从中间解码。
+      // 只在这种情况下重开共享流并通知已有中继端换源。首片发出前的加入可合并。
+      const resync = sentChunks;
       let mime;
       try {
-        mime = ensureSharedRecorder();     // 共享编码器，只有第一个中继端会真正创建
-      } catch (e) {
-        fail('unsupported-mime');
+        mime = !sharedRecorder || resync ? startSharedRecorder() : sharedRecorder.mimeType;
+      } catch {
+        failRelay(viewerId, 'unsupported-mime');
         return;
       }
-
       entry.mode = 'relay';
       entry.relayActive = true;
       relayViewers.add(viewerId);
       bus.emit('peer-mode', { viewerId, mode: 'relay', reason });
-
-      // 关键：必须先通知观看端准备中继播放（建立 MediaSource），
-      // 否则后续二进制分片到达时接收端还没有可写的 SourceBuffer。
-      signal.send({
-        type: 'relay-begin',
-        viewerId,
-        mime,
-        reason,
-      });
-
+      for (const id of resync ? relayViewers : [viewerId]) {
+        signal.send({ type: 'relay-begin', viewerId: id, mime, reason: peers.get(id).relayReason });
+      }
       bus.emit('peer-relay-start', { viewerId, mime });
     }
 
@@ -419,6 +349,8 @@
       setStream,
 
       setPaused,
+
+      setRelayGroup(enabled) { relayGroup = enabled; },
 
       setTurn(t) { turnCfg = t; },
 
@@ -456,7 +388,7 @@
         //
         // 校验语义：`peers.get(viewerId) !== entry` 为真即表示"本代已被弃用"。
         // 弃子链路要**静默退出**，绝不 enableRelay —— 它抛的错不是真错误。
-        const stale = () => peers.get(viewerId) !== entry;
+        const stale = () => peers.get(viewerId) !== entry || entry.pc !== pc;
 
         try {
           const offer = await pc.createOffer({
@@ -538,19 +470,8 @@
       /** 观看端状态回报：用于更新链路存活的权威依据 */
       onViewerStatus(payload) {
         const entry = peers.get(payload && payload.viewerId);
-        // 只在 P2P 阶段维护 liveness。进入 relay/failed 后看门狗已被
-        // clearInterval，继续写这些字段没有消费者，纯属多余状态更新
-        // （也让 `entry.liveness` 的语义变得含糊："最后一次 P2P 判定"还是"当前状态"）。
-        const p2pActive = entry && entry.mode !== 'relay' && entry.mode !== 'failed';
-        if (p2pActive && entry.liveness) {
-          const L = entry.liveness;
-          const now = payload.framesDecoded;
-          if (now != null) {
-            L.decodedGrew = L.lastDecoded >= 0 && now > L.lastDecoded;
-            L.lastDecoded = now;
-          }
-          // 无论这次是否带 framesDecoded，都算"报告还在来"
-          L.lastReport = Date.now();
+        if (entry?.pc && entry.liveness) {
+          checkLiveness(payload.viewerId, entry, payload.framesDecoded);
         }
         bus.emit('viewer-status', payload);
       },
@@ -570,7 +491,7 @@
        *   - reset() 只逐条 removeViewer（幂等）+ stopSharedRecorderIfIdle()，
        *     空闲才停、sharedRecorder 引用保留，便于重连后复用；
        *   - destroy() 额外 peers.clear() + retireSharedRecorder()（强制停止并
-       *     置空 sharedRecorder/sharedMime），是彻底的传输层销毁。
+       *     置空 sharedRecorder），是彻底的传输层销毁。
        */
       reset() {
         for (const id of [...peers.keys()]) removeViewer(id);
@@ -653,21 +574,14 @@
     // **静默忽略**（不报错、属性不存在），是很容易踩的坑。
     if (DEBUG) {
       Object.assign(bus, {
-        // 把某条 peer 的 liveness 直接置于"停滞"状态。
-        //
-        // 与 view.html 的 `__rejoin.forceStale()` 同构：看门狗的触发阈值是
-        // 15 秒真实时间，端到端等它会让用例慢到不可用（而且"等了 17 秒没触发"
-        // 无法区分"阈值没跨过"与"逻辑被跳过"）。把 stalledSince 推到 s 秒前，
-        // 就能在 1.5 秒内观察到结果。
-        //
-        // ⚠️ 只改 liveness 的时间戳，**不改** mode、不碰 pc —— 这样被测的
-        // 仍是真实的看门狗判定逻辑，而不是绕过它的假路径。
+        // 模拟连续收到相同解码数的报告，复用正常路径的暂停、连接和时长判定。
         forceStall(viewerId, secondsAgo) {
-          const e = peers.get(viewerId);
-          if (!e || !e.liveness) return false;
-          const s = Math.max(1, secondsAgo || 20);
-          e.liveness.lastReport = Date.now();      // 报告"新鲜"，避开节流豁免
-          e.liveness.stalledSince = Date.now() - s * 1000;
+          const entry = peers.get(viewerId);
+          if (!entry?.pc || !entry.liveness || entry.liveness.lastDecoded < 0) return false;
+          const now = Date.now();
+          entry.liveness.lastReport = now;
+          entry.liveness.stalledSince = now - Math.max(1, secondsAgo || 20) * 1000;
+          checkLiveness(viewerId, entry, entry.liveness.lastDecoded);
           return true;
         },
         /** 读某条 peer 的 liveness（断言用） */

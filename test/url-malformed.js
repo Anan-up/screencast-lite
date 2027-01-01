@@ -15,6 +15,7 @@
  * 依赖：无（Node 内置 http）。恒可运行。
  */
 const http = require('http');
+const { gunzipSync } = require('zlib');
 
 const PORT = process.env.PORT || 8080;
 const HOST = process.env.HOST || 'localhost';
@@ -22,11 +23,12 @@ const HOST = process.env.HOST || 'localhost';
 let pass = 0, fail = 0;
 function ok(n, c, e) { if (c) { pass++; console.log('  ✓ ' + n); } else { fail++; console.log('  ✗ ' + n + (e ? '  ' + e : '')); } }
 
-function get(path) {
+function get(path, headers = {}) {
   return new Promise((resolve) => {
-    const req = http.get({ host: HOST, port: PORT, path }, (res) => {
-      res.resume();
-      res.on('end', () => resolve({ status: res.statusCode }));
+    const req = http.get({ host: HOST, port: PORT, path, headers }, (res) => {
+      const chunks = [];
+      res.on('data', data => chunks.push(data));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
     });
     req.on('error', (e) => resolve({ status: 0, err: String(e.code || e) }));
     req.setTimeout(3000, () => { req.destroy(); resolve({ status: 0, err: 'TIMEOUT' }); });
@@ -50,6 +52,16 @@ function get(path) {
   const after2 = await get('/api/health');
   ok('第二种畸形（截断转义）也不致命', attack2.status === 400 && after2.status === 200,
      `attack=${attack2.status} health=${after2.status}`);
+
+  ok('路径中无效字符返回 400', (await get('/%00')).status === 400);
+  const plain = await get('/view', { 'Accept-Encoding': 'gzip;q=0' });
+  const zipped = await get('/view?r=ABCD', { 'Accept-Encoding': 'br, gzip' });
+  ok('接收页按请求压缩，解压后与原文一致',
+    !plain.headers['content-encoding'] && zipped.headers['content-encoding'] === 'gzip' &&
+    zipped.body.length < plain.body.length && gunzipSync(zipped.body).equals(plain.body));
+  const cached = await get('/view', { 'If-None-Match': plain.headers.etag });
+  ok('页面未更改时只返回 304', cached.status === 304 && cached.body.length === 0);
+  ok('配置接口不走静态缓存', (await get('/api/config')).headers['cache-control'] === 'no-store');
 
   console.log(`\n通过 ${pass}/${pass + fail}`);
   process.exit(fail ? 1 : 0);

@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Built%20with-WebRTC-32699a?style=flat-square&amp;labelColor=1e3553" alt="Built with · WebRTC">
-  <img src="https://img.shields.io/badge/Pairing-QR%20or%20PIN-137768?style=flat-square&amp;labelColor=1e3553" alt="Pairing · QR or PIN">
+  <img src="https://img.shields.io/badge/Pairing-QR%20or%20Code-137768?style=flat-square&amp;labelColor=1e3553" alt="Pairing · QR or code">
 </p>
 
 <p align="center">
@@ -12,25 +12,31 @@
   <sub>English · <a href="README_Simplified_Chinese.md">Simplified Chinese</a> · <a href="README_Classical_Chinese.md">Traditional Chinese</a></sub>
 </p>
 
-> **Design note** · A four-digit code lets you pair a display using just a keyboard. On a phone, scanning the QR code gets you into the same room.
+> **Design note** · A four-character code lets you pair a display using just a keyboard. On a phone, scanning the QR code gets you into the same room.
 
 <a name="guide"></a>
 
 # Screencast Lite
 
-Cast one web page's screen to another web page in real time. **Pure white minimalist style**, LAN P2P direct connection preferred, with automatic fallback to server relay when direct connection fails.
+Share a screen, window or browser tab with up to eight displays. Screencast Lite tries WebRTC first and switches to a WebSocket relay if a direct connection fails.
+
+**[Download v0.2](https://github.com/Anan-up/screencast-lite/releases/download/v0.2/screencast-lite.zip)** · [Release notes](releases/v0.2.md)
+
+In v0.2, phones can scan a LAN address even when the sender opens `localhost`. Multiple relayed displays share one upload from the sender. If a display joins an active relay, the others may briefly resynchronize.
 
 ## Quick Start
 
+Install Node.js 16 or later. Extract the release ZIP or clone the repository, then run these commands from the parent directory.
+
 ```bash
-cd screencast
-npm install          # runtime dependency is just ws (WebSocket server)
-node server/server.js
+cd screencast-lite
+npm install --omit=dev
+npm start
 ```
 
 > **Using pnpm?** The `pnpm-lock.yaml` in the repo locks both the runtime dependency `ws` and the dev dependency `puppeteer-core` (the latter is used by browser test cases and is not required), so both `pnpm install --frozen-lockfile` and `pnpm install` work directly. If you only want runtime dependencies and want to skip `puppeteer-core`, use `pnpm install --prod`.
 >
-> **Using npm?** Simply ignore `pnpm-lock.yaml`: `npm install` only installs `ws` from `dependencies`; `npm i -D puppeteer-core` installs the browser driver used for testing.
+> **Using npm?** `npm install` includes the test driver `puppeteer-core`. For a runtime-only install, use `npm install --omit=dev` to install just `ws`.
 
 After startup, the terminal prints the available addresses:
 
@@ -40,7 +46,9 @@ Local display   http://localhost:8080/view
 LAN display     http://192.168.x.x:8080/view
 ```
 
-**Usage**: On the computer you want to cast, open `/cast` → click "Select screen and start casting" → on the display device open `/view` → enter the 4-digit room code (or scan the QR code directly).
+**Usage** — Open `http://localhost:8080/cast` on the sender, select a screen, then open `/view` on the display and enter the four-character room code. A phone can scan the QR code to join directly.
+
+When the server listens on all interfaces, a local `/cast` page uses a LAN IPv4 address for the QR code. If several addresses appear, choose the one on the phone’s network. If only local access is available, the page shows a local link and hides the QR code. Opening `/cast` through a domain keeps the original scheme, hostname and port.
 
 ## Tech Stack
 
@@ -78,7 +86,7 @@ In relay mode, the sender uses `MediaRecorder` to encode the screen into WebM se
 
 > **Relay-mode HUD**: This link has no `RTCPeerConnection`, so `getStats()` returns nothing. Resolution and frame rate are therefore collected locally from the `<video>` element (`videoWidth/videoHeight`, `getVideoPlaybackQuality().totalVideoFrames` difference); **RTT is unobservable and always shows "—"** — a relay simply has no measurable link round-trip time, so this is an honest result, not a missing feature.
 
-> **Multi-screen shared encoder**: No matter how many displays are connected, relay uses only **one** `MediaRecorder`. Segments are routed to the corresponding display on the server via an 8-byte `viewerId` prefix — even 8 screens run only one VP8/VP9 encoder, so you won't see 8 encoders burning CPU simultaneously.
+> **Multi-screen relay** — Displays share a `MediaRecorder`. When `created.relayGroup` is `true`, the sender uploads one WebM payload for 2–8 relay displays. The frame starts with `@relay:N` followed by N eight-byte viewer IDs. The server forwards the payload to those displays only. Single displays and older servers use the original eight-byte prefix per display. If another display switches to relay after streaming has started, the relay displays briefly resynchronize to receive a fresh WebM initialization segment.
 
 ### Disconnect Behavior Between Display and Sender
 
@@ -208,7 +216,7 @@ npm test          # internally test/run-all.js starts the server → runs cases 
 | `test/replaced-guard.js` | Protocol-layer black box (real ws connecting to server) | **Control group**: a connection joining as viewer — its `offer` / binary frames **are indeed** forwarded to host — this is exactly the root cause of "non-host connections fall into the `else` branch"; **invariant**: a new ws gets a new code when the same code is occupied (evidence that no takeover happens when a live host occupies the code) |
 | `test/replaced-guard-race.js` | Protocol-layer black box + local white-box replica | **Invariant**: under observable timing, old host never receives `replaced` (S5, unobservable after `terminate()`, records `hit=null` and is **excluded from assertions**, not faked as evidence); **A/B**: removing the guard from the "locally-replicated forwarder" leaks 5 messages immediately (including malformed `viewerId: undefined`), reinstalling the guard blocks all |
 | `test/reconnect.js` | Browser (puppeteer) | **P0**: 11s after `close()` still CLOSED (never reconnects); returns to OPEN after `reconnectNow()`; `close()`'s permanent-close semantics not harmed |
-| `test/reconnect-closing.js` | Browser (puppeteer) | **P1**: `close()` + `reconnectNow()` within the same tick **deterministically hits the CLOSING window**, verifying no orphan connection (reverting the fix observes `openNow=2`, two ws OPEN simultaneously) |
+| `test/reconnect-closing.js` | Browser | No duplicate sockets during a handshake, close or scheduled retry. |
 | `test/replaced-ux.js` | Browser (puppeteer, hijacks `textContent` setter) | **UX**: after room takeover the link text should be `房间被接管，正在重连` → `…(n)` → `服务已连接`, and must **not** show a bare "connection interrupted" in between (would be misread as a network fault); normal disconnects still show "connection interrupted" (flag doesn't linger and false-report) |
 | `test/quality-injection.js` | Browser (puppeteer, canvas pseudo-stream) | **Regression**: a newly-joined display's `maxBitrate/maxFramerate` must equal the **current** user selection (three tiers verify 1.5M / 4M / 15M). Reverting the fix collapses all three tiers back to 4M/30 (3/7) — proves it catches the "hardcoded" defect |
 | `test/newcode-cleanup.js` | Browser (puppeteer, `__forceStarted` hook) | **Regression**: after clicking "new code", the transport layer's `peers` must be empty and `stats.total` zeroed. Reverting the fix leaves 3 entries (4/6) — exactly the "UI zeroed but transport layer not zeroed" decoupling defect |
@@ -219,24 +227,27 @@ npm test          # internally test/run-all.js starts the server → runs cases 
 | `test/static-hygiene.js` | Static scan (no browser dependency, always runnable) | **Hygiene**: scans destructuring declarations across 6 files, reports variables "destructured but never used"; includes a **reverse self-check** (synthetic samples must be reported, proving "zero findings" isn't a broken detector), contract assertions for the two historical issues `const { fps }` / `const { vt, at }`, and **`test/*.js` must not hardcode absolute node_modules paths** (a case once required an absolute path under `/tmp`; in an environment without that directory it was swallowed by try/catch and exit(0), and run-all only checks exit code → the only case covering the P0 flood defect silently SKIPped yet reported "pass") |
 | `test/crossroom.js` | Protocol-layer black box (three real ws: host A / host B / viewer) | **Regression**: when the same viewer ws switches from room A to B, old room references must be fully cleaned — old host receives `viewer-left`, `viewerId` is reassigned (reusing would make old host's `removeViewer` mistakenly hit the new room's peer), and on close only B receives notification. Reverting the fix: old host doesn't receive `viewer-left` (9/10) |
 | `test/stale-cond.js` | Browser (puppeteer, `__rejoin.forceStale*` hooks) | **White-box**: `forceStale` requires `withinWindow` and `advanced` **both** false to judge "frozen"; `forceStaleDrift()` counterexample proves the old implementation misjudges "still advancing" as frozen. 8/8 |
-| `test/relay-nochurn.js` | Browser (puppeteer, `__vx.startRelayPlayback()`) | **Regression**: after switching to relay, `scheduleRejoin(false)` must cancel the rebuild — `mode` stays `relay`, `rejoinInFlight` false, `rejoinAttempts` stays 0. Reverting the fix flips `mode` to `connecting`, `attempts=1` (3/6), i.e., the "switch to relay → rebuild P2P → fail again" oscillation |
+| `test/relay-nochurn.js` | Browser | Direct entry into relay displays video and cancels unnecessary P2P rebuilds. |
 | `test/selfheal.js` | Browser (puppeteer, canvas `captureStream` feeding `#video`) | **Regression**: after judging "picture alive" and cancelling this rebuild, it **must reschedule**. Reverting leaves `rejoinChecks` frozen at 1, `lastVideoTime` stops updating (5/7), exactly the "cancel is final → picture frozen until manual refresh" defect. 7/7 |
 | `test/unload-no-leave.js` | Browser (puppeteer, `__sent` outbound instrumentation) | **P0 regression**: in `beforeunload`, `track.stop()` triggers `ended` → `endSession()` → sends `leave`, overriding the just-sent `host-away` and destroying the room immediately (breaking the README's promise of "seamless resume after refresh"). The case uses the `unloading` hook to build two control groups: normal stop `__sent=["leave"]`, during unload `__sent=[]`. Reverting the fix: leave still sent during unload (6/7) |
-| `test/pause-watchdog.js` | Browser (puppeteer, real host+viewer two pages + `forceStall`) | **P1 regression**: when push is paused, the receiver's `framesDecoded` stops increasing, while `viewer-status` still reports periodically — the watchdog would **irreversibly** switch this display to relay after 15 seconds. Two A/B groups (`setPaused(false)` should degrade / `setPaused(true)` should not). Reverting the fix: group B `mode` becomes `relay` (3/5) |
+| `test/pause-watchdog.js` | Browser | On one live P2P connection, simulated decoder stalls trigger relay only after resuming. |
 | `test/rejoin-schedule.js` | Browser (puppeteer, real host room + two view pages) | **P1 regression**: ① `host-return`'s `scheduleRejoin(true)` must preempt the pending backoff timer (old code's `if (rejoinTimer) return` swallows it → picture permanently frozen); ② both `leave()` and `onHostGone()` must clear `rejoinTimer`/`rejoinInFlight`. **Two separate A/Bs**: reverting only the `onHostGone` one → 12/14. Plus a pre-guard self-check (the first `if (!roomCode \|\| !signal \|\| signal.state !== 1) return` in `scheduleRejoin` must pass): in A/B, `__signal.close()` breaks the precondition → that assertion turns red, dragging downstream cases down to 11/15 |
 | `test/join-failed-backoff.js` | Browser (puppeteer, real host room + host-away grace window + `__joinLog` outbound instrumentation) | **P0 regression**: within the host-away grace window `room.host=null`, a display's rebuild join will always receive `join-failed`; old code called `scheduleRejoin(true)` in that branch (delay=0, no quota, no rate limit) → "join-failed → immediate join" RTT flood (locally measured **29,773 times in 4 seconds**). Fix routes through `scheduleRejoin(false)` backoff. Assertions: 4s window join ≤5, `rejoinAttempts>0` (quota consumed), `rejoinInFlight` stays true (backoff chain unbroken). Plus a force-preempts-force crash case where **the force timer must not decrement `rejoinAttempts` extra** (`rejoinTimerFromForce` source flag). **Separate A/Bs**: reverting Bug 1 fix → 29,773 times (5/8); reverting Bug 2 fix → `before=2 after=0` (7/8) |
 | `test/server-restart-rejoin.js` | Browser (puppeteer, private-port standalone service + real host+viewer two pages + `SIGKILL` service then restart) | **P2.5 regression**: when the server process is killed/restarted, the viewer's ws closes → close handler only changes the banner without clearing `joined` → after signaling reconnects, open's `!joined` guard blocks re-joining, and the display becomes a "ghost" on the new server (new instance has no old room state, `room-closed` can't be resent). **Key precondition**: before killing the service, use `__host.forceStall` to force the session into relay (viewer has no pc to fail); otherwise in P2P mode old code self-heals slowly via `pc failed → scheduleRejoin`, and A/B can't catch the "permanently stuck" defect. Fix: close clears `joined` and sets `sessionSevered`, open destroys the old transport layer for a severed session (`destroy` resets mode to `connecting`, otherwise the backoff chain's "decision 1" misjudges the re-join as "already in relay" and cancels) + sets `rejoinInFlight` (join-failed goes through backoff chain) + immediately re-joins. **A/B**: reverting the fix → 10/14 (⑦ `joined` residual true, ⑪ `__joinLog` zero growth, ⑫ not rejoined, ⑬ banner stuck — 4 red) |
-| `test/url-malformed.js` | Protocol-layer black box (real HTTP request to server) | **P1 regression**: `GET /%` (unescaped `%`) — old code's `decodeURIComponent` in `serveStatic` throws an **uncaught** `URIError` → process exit (DoS). Fix wraps decode in try/catch, returns 400 without dying. Assertions: returns 400 and the server process remains alive afterward. **A/B**: reverting Bug 2 fix → server exits (1/4, remaining assertions fail because the service is already dead) |
-| `test/relay-frame-cap.js` | Protocol-layer black box (real host ws sends binary segments) | **P1 regression**: relay segments exceeding `RELAY_FRAME_MAX` (1MB) must be **dropped** by the server, without harming legitimate ≤1MB segments (max legitimate segment under 15Mbps/120ms is ~225KB). `frame()` simulates a real frame header with an 8-byte space-padded `viewerId` prefix. **A/B**: reverting Bug 8 fix → oversized segment forwarded (3/4, one assertion red because the large frame arrived) |
-| `test/relay-degrade.js` | Browser (puppeteer, hijack `MediaSource` + fake signal feeding vx) | **P1 regression**: ① Bug 1 relay blob playback's `scheduleBlobPlay` must not re-schedule via `clearTimeout` (segments arriving faster than 1s → timer starves → permanent black screen); ② Bug 4 `addSourceBuffer` failure must degrade to `relay-blob` (handing over already-received segments); ③ Bug 6 `destroy()` must clear `blobTimer`. **Separate A/Bs**: reverting Bug 1 → black screen no recovery (5/6); reverting Bug 4 → stuck no degrade (5/6) |
-| `test/host-stats-classify.js` | Browser (puppeteer, white-box `getPeers()`) | **P1 regression**: `cast.html`'s stats mistakenly classifies `p2p-relay` as `p2p`; fix: only `e.mode==='relay' \|\| e.mode==='p2p-relay'` counts as `relay` (aligned with `updateModeTag`). **A/B**: reverting Bug 3 fix → `p2p-relay` still counted as `p2p` (2/4) |
-| `test/report-gating.js` | Browser (puppeteer, `__sent` outbound instrumentation) | **P1 regression**: when not connected (non-`connected`), `viewer.report()` must not send `viewer-status` (empty payload would pollute the watchdog's freshness guard). Uses delta counting (asserts `sent.length - before`) to avoid cumulative counting going red in A/B due to "invalid reports that should have been sent anyway". **A/B**: reverting Bug 9 fix → still reports when disconnected (1/2) |
+| `test/url-malformed.js` | HTTP | Invalid paths return 400 and the service stays up. Checks gzip, 304 revalidation and `no-store` for configuration. |
+| `test/relay-frame-cap.js` | WebSocket | Tests single-display delivery and eight-display forwarding, target deduplication and rejection of oversized or truncated frames. The 1 MiB cap includes the header. |
+| `test/relay-degrade.js` | Browser | Blob fallback, queue limits, live playback catch-up and stale callbacks after teardown. |
+| `test/qr-pairing.js` | Browser | QR link, interface selection, local-only hint and HTTPS origin. |
+| `test/relay-multi.js` | Browser | Two displays join at different times, decode real WebM, share one upload and return to unicast when one leaves. |
+| `test/relay-sender.js` | Node.js | Shared encoding, frame size limits, legacy unicast, recorder errors and the decode watchdog. |
+| `test/host-stats-classify.js` | Browser | TURN and relay classification, per-row status updates and removal of stale status. |
+| `test/report-gating.js` | Browser | Only connected P2P sessions send `viewer-status`. |
 | `test/turn-urls-split.js` | Browser (puppeteer, white-box `Cast.buildIceServers`) | **P1 regression**: `turn.urls` as comma-separated string (`turn:a,turn:b`) must be split into multiple entries; old code stuffed the whole string into `rtcConfig.iceServers[].urls` (a comma string that's neither string nor array) → that TURN is invalid. **A/B**: reverting Bug 7 fix → comma string not split (1/4) |
 | `test/addviewer-vs-reset.js` | Browser (puppeteer, hijack `RTCPeerConnection.createOffer` gate + `__signal.close()`) | **Guard lock**: Bug 5 report claims `cast.html`'s `viewerMap` and `host.peers` have a "brief decoupling window" that leaves zombie peers; measured the window is **unreachable** (`insert-before-await` + `delete-on-reset` make zombies unreachable), so this case isn't "revert-fix-turns-red" but **proves the revert path is safe** — a pending `addViewer` at disconnect produces no orphan peer after reconnect (4/4 always green, as a defensive invariant contract) |
 
 > The two `replaced`-related tests originally existed only in a dev temporary directory and were not shipped with the project, causing this document's references to point to non-existent files. They are now included in `test/` and wired into `npm test`. They are the evidence chain for the argument "why keep the `replaced` dead code" — without them the 0/5 and A/B conclusions can't be re-verified.
 >
-> **All 28 case files** in the table above are in the repo's `test/` directory, scheduled uniformly by `test/run-all.js`'s `SUITES`; the previous "dev-period cases" (`stale-cond` / `relay-nochurn` / `selfheal` / `crossroom`) have all been promoted to formal files, no longer dead references.
+> **All 31 case files** in the table above are in the repo's `test/` directory, scheduled uniformly by `test/run-all.js`'s `SUITES`; the previous "dev-period cases" (`stale-cond` / `relay-nochurn` / `selfheal` / `crossroom`) have all been promoted to formal files, no longer dead references.
 
 **Signaling from a normal display is still forwarded normally** (the guard only targets dead/replaced connections): `offer`/`answer`/`ice`/`viewer-status` all work as usual, and binary relay frames also go through `room.host.send`. Any "the guard slowed/broke the normal flow" regression would surface in the "not falsely harmed" group of these two tests.
 
@@ -273,10 +284,10 @@ The signaling layer (`public/js/core.js`) provides two methods to "disconnect th
 
 | Method | Behavior | Use case |
 |---|---|---|
-| `close()` | Sets `closedByUser = true`, after which `ws.onclose` **directly returns**, the signaling layer **never reconnects** | Only when the page is about to unload (`beforeunload`) — indeed it shouldn't reconnect then |
-| `reconnectNow()` | Disconnects the current ws and goes through **normal exponential backoff reconnect** | Any scenario needing "switch to a new ws and continue" |
+| `close()` | Cancels pending retries and disables automatic reconnect | Page unload (`beforeunload`) |
+| `reconnectNow()` | Enables automatic reconnect and checks the current socket state | Recover signaling without a page refresh |
 
-**Why `close()` can't be used for "want to reconnect"**: `closedByUser` is a one-way flag, never reset in `connect()`. Once called, any subsequent disconnect won't trigger reconnect, the page permanently stuck at "connection interrupted", only a refresh helps.
+`close()` disables automatic reconnect until an explicit `reconnectNow()` call.
 
 `reconnectNow()` has three internal treatments, **none of which can be omitted** — omitting any silently breaks it:
 
@@ -285,15 +296,16 @@ The signaling layer (`public/js/core.js`) provides two methods to "disconnect th
 - Not resetting `closedByUser` → this method's correctness **depends on call order**: as long as someone (even code elsewhere) called `close()` once, the residual `true` short-circuits all subsequent `reconnectNow()`. After reset, the method is self-contained: no matter what happened before, calling it always reconnects.
 - Not resetting `retry` → the two branches behave inconsistently. After the `OPEN` branch's `ws.close()`, `onclose` computes `600 * 1.6^retry` using the **current** retry; if 5 consecutive failures happened before (`retry=5`), the user clicking "reconnect" would wait ~6.3 seconds to start, contradicting "reconnect immediately" semantics. So `retry = 0` is hoisted before the branch, both paths count from 0.
 
-**2. `readyState` must be three branches, not `>= 2`**
+**2. Handle each WebSocket state separately**
 
 WebSocket's `onclose` **only dispatches once**, but `CLOSING(2)` and `CLOSED(3)` are opposite in "whether `onclose` has dispatched":
 
 | readyState | Meaning | onclose dispatched? | Correct handling |
 |---|---|---|---|
+| `0` CONNECTING | Handshake in progress | No | Keep the connection that is already opening |
 | `1` OPEN | Normal | No | Actively `ws.close()`, let `onclose` do backoff reconnect |
 | `2` CLOSING | Closing (during handshake) | **No, about to dispatch** | **Remove old socket's event callbacks**, then immediately `connect()` |
-| `3` CLOSED | Closed | Yes | Directly `connect()` — another `ws.close()` produces no new event |
+| `3` CLOSED | Closed | Yes | Cancel the scheduled retry and call `connect()` |
 
 Merging `2` and `3` into `>= 2` (as the early implementation did) causes the ws created during **CLOSING** to become an orphan connection:
 
@@ -308,7 +320,7 @@ Directly connect() during the CLOSING window
 
 Why CLOSING chooses "remove callbacks + immediately reconnect" instead of "do nothing, wait for onclose": the latter also produces no orphan, but the user waits tens to hundreds of milliseconds to recover. `reconnectNow()`'s semantics is "switch to a new one immediately", so it removes old callbacks to eliminate the collision risk while immediately building the new connection.
 
-**3. The three branches' boundaries must be precisely determined by `readyState`**, not by range comparisons like `>=` — `CLOSING` and `CLOSED` have **opposite** handling, and grouping them is the root cause of this bug.
+**3. Cancel pending retries.** Both `close()` and `reconnectNow()` clear the retry timer. If a close listener has already started a new connection, the old socket cannot schedule another retry.
 
 A/B verification across the board:
 
@@ -330,14 +342,7 @@ The basis is the **receiver-reported `framesDecoded`** (real decoded frame count
 - When capturing a **static desktop**, the encoder may output zero for a long time; using the sender metric would misjudge a healthy low-latency P2P as failed;
 - The viewer is mostly parked as a monitor; when the page goes to background, Chrome/Safari throttle timers **to minute-level**, so "how long since last report" also can't be a failure basis.
 
-So degradation only happens when "the receiver has 15 consecutive seconds of zero growth in decoded frames", and real disconnects are directly covered by `connectionState` / `iceConnectionState` changes.
-
-**The report itself is also throttled**, so "how long since last report" is only used to **skip** this round's judgment, never to **trigger** degradation:
-
-- If over 30 seconds since the last report, the receiver's report is throttled or interrupted, and it's impossible to judge whether the peer is actually decoding → skip this round entirely, neither accumulating stall time nor degrading;
-- Only when reports keep arriving normally and `framesDecoded` has 15 consecutive seconds of no growth is silent interruption confirmed.
-
-Otherwise a subtle false positive appears: background tab timers throttled → reports stop → `decodedGrew` frozen at the last `false` → stall timer keeps accumulating → after 15 seconds a **healthy P2P connection** is degraded to relay.
+The sender checks each valid `viewer-status` report while P2P is connected. Reports normally arrive every two seconds. Relay starts only when matching `framesDecoded` samples span at least 15 seconds. A pause, disconnection, invalid count, count change or gap of more than six seconds resets the observation window. A missing report alone cannot trigger relay. `connectionState` and `iceConnectionState` still handle explicit failures.
 
 ### Link type determination
 
@@ -395,19 +400,19 @@ realm=your-server.com
 
 - Room code is 4 digits, charset excludes confusable characters (`0/O/1/I`), generated by `crypto.randomInt`
 - Max 8 displays per room
-- Rooms auto-reclaimed after 6 hours of inactivity
+- Rooms expire after six hours of inactivity. Host heartbeat replies keep active P2P sessions alive.
 - Room invalidated immediately when sender stops casting / closes page, displays receive notification
 
 ## Browser Requirements
 
 Requires a modern browser supporting `getDisplayMedia` + `MediaRecorder` + `MediaSource` (recent Chrome / Edge / Firefox).
 
-> **HTTP environment note**: browsers usually only expose screen capture under HTTPS or `localhost`. This project by default allows LAN private ranges (`10.x` / `192.168.x` / `172.16-31.x` / `*.local`), so accessing `http://192.168.x.x:8080` directly within the LAN works. For public deployment, be sure to use HTTPS.
+> **Screen capture** — Open the sender on `localhost` or HTTPS. CORS headers cannot grant capture permission over plain HTTP on a LAN address. The display can open the server’s LAN HTTP address.
 
 ## Project Structure
 
 ```
-screencast/
+screencast-lite/
 ├── server/
 │   └── server.js          # static hosting + WebSocket signaling + room management + binary relay + TURN credentials
 ├── public/
@@ -445,13 +450,16 @@ screencast/
 │   ├── url-malformed.js       # protocol layer: malformed URL doesn't kill service (GET /% → 400)
 │   ├── relay-frame-cap.js     # protocol layer: relay segment 1MB cap (drop oversized)
 │   ├── relay-degrade.js       # browser: blob timer flood / addSourceBuffer degrade
+│   ├── qr-pairing.js          # browser QR pairing and address selection
+│   ├── relay-multi.js         # browser relay playback on two displays
+│   ├── relay-sender.js        # Node.js relay framing and watchdog
 │   ├── host-stats-classify.js # browser: stats classifies p2p-relay into relay
 │   ├── report-gating.js       # browser: don't send invalid viewer-status when disconnected
 │   ├── turn-urls-split.js     # browser: buildIceServers normalizes TURN addresses
 │   ├── addviewer-vs-reset.js  # browser: pending addViewer at disconnect leaves no zombie (guard lock)
 │   └── static-hygiene.js      # static: unused destructured variables + comment contracts
 ├── package.json
-├── pnpm-lock.yaml         # dependency lock (ws only; ignorable when installing with npm)
+├── pnpm-lock.yaml         # dependency lock (ws + puppeteer-core; ignorable when installing with npm)
 └── README.md
 ```
 
@@ -464,7 +472,9 @@ The form and assertions of each case file under `test/` are in the [Running Test
 | `GET /api/config` | Get ICE configuration (including dynamic TURN credentials) |
 | `GET /api/health` | Health check, returns room count and uptime |
 | `GET /cast` | Sender page |
-| `GET /view` | Receiver page (supports `?r=ABCD` to prefill room code) |
+| `GET /view` | Receiver page. Add `?r=ABCD` to join a room automatically. |
+
+The server uses `ETag` to revalidate static assets. Browsers that accept gzip can receive compressed HTML, CSS and JavaScript up to 256 KiB per source file. `/api/config` uses `Cache-Control: no-store`.
 
 ## Debugging & Automated Testing
 
@@ -473,7 +483,7 @@ Both pages support `?debug=1`, which does exactly one thing: exposes internal st
 | Page | Global object | Purpose |
 |---|---|---|
 | Sender `/cast?debug=1` | `window.__signal` | Signaling instance (including `.socket`, can force-disconnect to simulate drop) |
-| | `window.__host` | Transport layer instance (including `peerIds` current peer id list, `peerModes` id→mode map, `peerState(id)` pc connection state, `peerLiveness(id)` watchdog input, `forceStall(id, s)` push stall timestamp back, `setPaused(bool)` pause toggle) |
+| | `window.__host` | Transport layer instance (including `peerIds` current peer id list, `peerModes` id→mode map, `peerState(id)` pc connection state, `peerLiveness(id)` watchdog input, `forceStall(id, s)` simulate sustained decoder stall, `setPaused(bool)` pause toggle) |
 | | `window.__sent` | Outbound signaling trace (`[{type, t}]`), for asserting "a message was **not** sent" |
 | | `window.__endSession` / `__setUnloading` | Directly drive the session-end path, reproducing behavior during unload |
 | | `window.__forceStarted` | Set `started`, letting automation reach the branch after the `if (!started) return` guard (e.g., the "new code" button) — headless can't go through `getDisplayMedia`'s system picker |
@@ -506,10 +516,10 @@ npm test
 
 Orchestrated by `test/run-all.js`: automatically (or reuse) starts the signaling service → runs all cases under `test/` in order → final cleanup. The port can be overridden with `TEST_PORT` (default `8080`).
 
-Browser cases (21 total, including `reconnect.js` / `rejoin-schedule.js` / `join-failed-backoff.js` / `server-restart-rejoin.js` / `relay-degrade.js` etc.) need **Chromium + `puppeteer-core`** (dev dependency). Without `puppeteer-core`, these cases print `SKIP` and exit 0, and do **not** hard-fail `npm test` — users who installed only runtime dependencies can still run protocol-layer and static cases. To avoid "skips misreported as passes", `run-all.js` distinguishes `SKIP` from `PASS`: the summary line explicitly writes "X/28 passed, Y skipped", and only exits non-zero on a **real failure**. To run fully:
+Of the 31 test files, 23 need `puppeteer-core` and a Chromium-based browser. `npm test` checks common Chrome, Chromium and Edge paths on Windows, macOS and Linux. Set `CHROME_PATH` to override detection. Without `puppeteer-core`, browser tests report `SKIP` separately from passes. To run the full suite with a specific browser, use
 
 ```bash
-npm i -D puppeteer-core      # or after making it globally available, set CHROME_PATH to chromium
+npm install
 CHROME_PATH=/usr/bin/chromium npm test
 ```
 

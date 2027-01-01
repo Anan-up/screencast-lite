@@ -100,7 +100,33 @@ function frame(viewerId, payload) {
   await waitMsg(host, (m) => m.type === 'pong', 3000).catch(() => {});
   ok('丢弃超限帧后信令链路仍正常', host.inbox.some((m) => m.type === 'pong'));
 
+  // 多目标帧只转发一次给指定的大屏。用有序信令作为屏障，检查未指定的接收端。
+  const group = [viewer];
+  const ids = [vid];
+  for (let i = 1; i < 8; i++) {
+    const v = await open();
+    v.send(JSON.stringify({ type: 'join', code: created.code }));
+    ids.push((await waitMsg(v, m => m.type === 'joined')).viewerId);
+    group.push(v);
+  }
+  const before = group.map(v => v.bin.length);
+  const sendGroup = (targets, data) => host.send(Buffer.concat([
+    Buffer.from('@relay:' + targets.length + targets.join('')), data,
+  ]));
+  sendGroup(ids, smallPayload);
+  sendGroup([ids[0], ids[0], ids[1]], Buffer.from('second'));
+  sendGroup(ids, bigPayload);
+  host.send(Buffer.from('@relay:8short'));
+  host.send(JSON.stringify({ type: 'stats', payload: { marker: 'done' } }));
+  await Promise.all(group.map(v => waitMsg(v, m => m.type === 'stats' && m.payload.marker === 'done')));
+  ok('8 台均收到完整数据，重复目标只收一次，其余设备不收定向片，超限或不完整帧丢弃',
+    group.every((v, i) => {
+      const got = v.bin.slice(before[i]);
+      return got.length === (i < 2 ? 2 : 1) && got[0].equals(smallPayload) &&
+        (i >= 2 || got[1].toString() === 'second');
+    }));
+
   console.log(`\n通过 ${pass}/${pass + fail}`);
-  [host, viewer].forEach((w) => { try { w.close(); } catch {} });
+  [host, ...group].forEach((w) => { try { w.close(); } catch {} });
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error('测试异常：', e); process.exit(1); });

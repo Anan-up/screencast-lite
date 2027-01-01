@@ -75,26 +75,33 @@
     const DEBUG = new URLSearchParams(location.search).has('debug');
     let ws = null;
     let retry = 0;
+    let retryTimer = null;
     let closedByUser = false;
     let pingTimer = null;
     let lastRtt = null;
 
+    function cancelRetry() {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
     function connect() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const full = url || `${proto}//${location.host}`;
-      ws = new WebSocket(full);
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(full);
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
 
-      ws.onopen = () => {
+      socket.onopen = () => {
         retry = 0;
-        bus.emit('open');
         clearInterval(pingTimer);
         pingTimer = setInterval(() => {
-          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', t: Date.now() }));
+          if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'ping', t: Date.now() }));
         }, 5000);
+        bus.emit('open');
       };
 
-      ws.onmessage = (ev) => {
+      socket.onmessage = (ev) => {
         if (typeof ev.data !== 'string') { bus.emit('binary', ev.data); return; }
         let msg; try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'pong') { lastRtt = Date.now() - msg.t; bus.emit('rtt', lastRtt); return; }
@@ -102,17 +109,22 @@
         bus.emit('*', msg);
       };
 
-      ws.onclose = (ev) => {
+      socket.onclose = (ev) => {
+        if (ws !== socket) return;
         clearInterval(pingTimer);
         bus.emit('close', ev);
-        if (closedByUser) return;
+        // close 监听器可以同步调用 close() 或 reconnectNow()。
+        if (closedByUser || ws !== socket) return;
         // 指数退避，最高 8 秒
         const delay = Math.min(8000, 600 * Math.pow(1.6, retry++));
-        setTimeout(connect, delay);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          connect();
+        }, delay);
         bus.emit('reconnecting', { attempt: retry, delay });
       };
 
-      ws.onerror = () => bus.emit('error');
+      socket.onerror = () => bus.emit('error');
     }
 
     connect();
@@ -136,7 +148,12 @@
       // 只用于**页面即将卸载**（beforeunload）这类"确实不该再重连"的场景。
       // 需要"断开当前连接并重连"时请用 reconnectNow()，不要用本方法。
       close: {
-        value() { closedByUser = true; clearInterval(pingTimer); try { ws.close(); } catch {} },
+        value() {
+          closedByUser = true;
+          cancelRetry();
+          clearInterval(pingTimer);
+          try { ws.close(); } catch {}
+        },
       },
       // 主动断开当前 ws，让 onclose 走**正常的指数退避重连**路径，
       // 或在 socket 已不可救时立即换一条新的。
@@ -160,10 +177,11 @@
       //   （retry=5），用户点"重连"却要等约 6.3 秒才开始，与"立刻重连"的
       //   语义不符。提到分支之前统一复位，两条路径都从 0 开始退避。
       //
-      // ---- readyState 必须三分支，不能写成 `>= 2` ----
+      // ---- 按 readyState 分别处理 ----
       //   WebSocket 的 onclose **只派发一次**，但 CLOSING(2) 与 CLOSED(3)
       //   在"onclose 是否已派发"上恰好相反：
       //
+      //     CONNECTING(0) → 已在握手，复用这次连接，避免并发新建。
       //     OPEN(1)    → 主动 ws.close()，onclose 会正常派发并触发 connect()
       //     CLOSING(2) → onclose **尚未**派发、即将派发。此时若抢先 connect()，
       //                  会与随后的 onclose → connect() 撞车：
@@ -175,8 +193,7 @@
       //                  所以这里先把旧 socket 的事件回调**摘除**，再立即 connect()——
       //                  既消除撞车，又满足"立刻换一条"的语义（若仍等 onclose，
       //                  用户会感觉"点了没反应"）。
-      //     CLOSED(3)  → onclose 早已派发过，再 ws.close() 不产生新事件，
-      //                  必须直接 connect()，否则永远等不到 onclose。
+      //     CLOSED(3)  → 取消可能挂起的退避定时器，直接 connect()。
       //
       // 典型用途：收到服务端的 replaced（房间已被别处接管）后，
       // 本连接的 role 已被标为 'replaced'，服务端对它的一切消息静默丢弃，
@@ -184,9 +201,11 @@
       reconnectNow: {
         value() {
           closedByUser = false;
+          cancelRetry();
           clearInterval(pingTimer);
           retry = 0;
 
+          if (ws && ws.readyState === 0) return;   // CONNECTING
           if (ws && ws.readyState === 1) {          // OPEN
             try { ws.close(); } catch { /* ignore */ }
             return;                                  // 交给 onclose 走退避重连

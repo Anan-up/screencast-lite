@@ -18,9 +18,11 @@
     let mode = 'connecting';
 
     // ---- 中继播放：把 WebM 分片喂进 MediaSource ----
+    const MAX_RELAY_CHUNKS = 120;
     let mediaSource = null;
     let sourceBuffer = null;
     let queue = [];
+    let needsInitSegment = true;
     let videoEl = null;
     let mimeType = null;
     let currentUrl = null;   // 当前 video 元素持有的 ObjectURL，切换/销毁时需释放
@@ -35,40 +37,54 @@
     let lastQualityFrames = null;
     let lastQualityAt = 0;
 
+    function stopRelayPlayback() {
+      clearTimeout(blobTimer);
+      blobTimer = null;
+      if (sourceBuffer) sourceBuffer.removeEventListener('updateend', onUpdateEnd);
+      try { if (mediaSource && mediaSource.readyState === 'open') mediaSource.endOfStream(); } catch {}
+      mediaSource = null;
+      sourceBuffer = null;
+      queue = [];
+      needsInitSegment = true;
+      blobParts = [];
+      if (currentUrl) {
+        try { URL.revokeObjectURL(currentUrl); } catch {}
+        currentUrl = null;
+        if (videoEl) videoEl.removeAttribute('src');
+      }
+    }
+
+    function playRelayUrl(url) {
+      const prev = currentUrl;
+      currentUrl = url;
+      videoEl.src = url;
+      videoEl.play().catch((e) => {
+        if (currentUrl === url && e.name === 'NotAllowedError') bus.emit('play-blocked');
+      });
+      if (prev) URL.revokeObjectURL(prev);
+    }
+
     function startRelayPlayback(mime) {
       if (!videoEl) return;
+      stopRelayPlayback();
+      // srcObject 优先于 src，保留旧 P2P 轨道会阻止中继播放。
+      videoEl.srcObject = null;
       mimeType = mime || 'video/webm;codecs=vp8';
       if (!('MediaSource' in window) || !MediaSource.isTypeSupported(mimeType)) {
         // 回退：把分片攒成 Blob 后整体播放（延迟较高但总比黑屏好）。
-        // 注意：MediaSource 支持与否由浏览器/编解码器能力决定，运行期不会变化，
-        // 所以这里一旦降到 relay-blob 就没有、也不需要"升级回 relay"的路径。
-        //
-        // 清空 queue：正常流程下走到这里 queue 应该是空的（MediaSource 从未建过），
-        // 但存在一条会留下残渣的路径：
-        //   - 某些实现下 isTypeSupported 可能在 'relay' 已跑过一轮后翻脸返回 false。
-        // 不清的话这些分片既不会被消费（blob 分支只认 blobParts），
-        // 又会一直占着内存，且下次真正切到 blob 时可能混入不同 mime 的数据。
-        //
-        // 注：早期这里还列过一条 `relay-begin 与 relay-mime 是两条独立消息，
-        // 若 host 因竞态重发` —— 那在**当前协议下不存在**：服务端转发白名单
-        // 不含 relay-mime，host 也从不单独发它（mime 只随 relay-begin 带过来）。
-        // 本函数确实会被重复调用（relay-begin handler 每次都会重建 vx 再调它），
-        // 但清空 queue 的理由是上面那条，与"两条消息"无关。
-        queue = [];
-        blobParts = [];
         mode = 'relay-blob';
         bus.emit('relay-mode', { mode, degraded: true });
         return;
       }
-      mediaSource = new MediaSource();
-      if (currentUrl) { try { URL.revokeObjectURL(currentUrl); } catch {} }
-      currentUrl = URL.createObjectURL(mediaSource);
-      videoEl.src = currentUrl;
-      mediaSource.addEventListener('sourceopen', () => {
+      const source = new MediaSource();
+      mediaSource = source;
+      source.addEventListener('sourceopen', () => {
+        // destroy 或换源后不能再接管复用的 video，尤其不能误触发降级。
+        if (mediaSource !== source) return;
         try {
-          sourceBuffer = mediaSource.addSourceBuffer(mimeType);
+          sourceBuffer = source.addSourceBuffer(mimeType);
           sourceBuffer.mode = 'sequence';
-          sourceBuffer.addEventListener('updateend', flush);
+          sourceBuffer.addEventListener('updateend', onUpdateEnd);
           flush();
         } catch (e) {
           // addSourceBuffer 失败：isTypeSupported 通过并不保证 SourceBuffer
@@ -89,9 +105,25 @@
           bus.emit('relay-mode', { mode, degraded: true });
           scheduleBlobPlay();
         }
-      });
+      }, { once: true });
       mode = 'relay';
+      playRelayUrl(URL.createObjectURL(source));
       bus.emit('relay-mode', { mode, degraded: false });
+    }
+
+    function onUpdateEnd(event) {
+      if (event.target !== sourceBuffer) return;
+      // 异步追加完成后才有最新的缓冲范围，队列已空也要检查延迟。
+      if (!videoEl.paused && !videoEl.seeking) {
+        try {
+          const ranges = sourceBuffer.buffered;
+          const last = ranges.length - 1;
+          if (last >= 0 && ranges.end(last) - videoEl.currentTime > 1.4) {
+            videoEl.currentTime = Math.max(ranges.start(last), ranges.end(last) - 0.25);
+          }
+        } catch {} // 浏览器可能已从 MediaSource 分离 SourceBuffer
+      }
+      flush();
     }
 
     function flush() {
@@ -99,11 +131,10 @@
 
       // 先取队首但不出队：appendBuffer 抛 QuotaExceededError 时
       // 必须把这个分片保留在队列里，否则会持续丢帧导致花屏 / 时间戳断裂
-      const buf = queue[0];
-      let appended = false;
       try {
-        sourceBuffer.appendBuffer(buf);
-        appended = true;
+        sourceBuffer.appendBuffer(queue[0]);
+        queue.shift();
+        needsInitSegment = false;
       } catch (e) {
         // 缓冲区满：清掉已播放的部分，本分片留待下一次 updateend 重试
         try {
@@ -113,20 +144,6 @@
           }
         } catch {}
       }
-      if (appended) queue.shift();
-
-      // 队列过长说明消费跟不上（接收端卡顿），丢最旧的以免无限增长
-      if (queue.length > 120) queue.splice(0, queue.length - 120);
-
-      // 追赶：让播放头贴近最新数据，压低延迟
-      try {
-        if (mediaSource && mediaSource.buffered.length) {
-          const end = mediaSource.buffered.end(mediaSource.buffered.length - 1);
-          if (end - videoEl.currentTime > 1.4) {
-            videoEl.currentTime = end - 0.25;
-          }
-        }
-      } catch {}
     }
 
     function onRelayChunk(buf) {
@@ -134,13 +151,13 @@
       // 正常流程下服务端已按 viewerId 定向转发，这里再兜一层防御。
       if (mode !== 'relay' && mode !== 'relay-blob') return;
 
-      if (mode === 'relay-blob') {
-        blobParts.push(buf);
-        scheduleBlobPlay();
-        return;
-      }
-      queue.push(buf);
-      flush();
+      // 在入队时限制积压，覆盖尚未 sourceopen、追加中和后台定时器被节流的情况。
+      // WebM 首片携带初始化信息，消费前只能从第二片起淘汰。
+      const pending = mode === 'relay-blob' ? blobParts : queue;
+      if (pending.length >= MAX_RELAY_CHUNKS) pending.splice(needsInitSegment ? 1 : 0, 1);
+      pending.push(buf);
+      if (mode === 'relay-blob') scheduleBlobPlay();
+      else flush();
     }
 
     // 降级模式：攒 1 秒分片合成一个可播放 Blob
@@ -158,12 +175,8 @@
         if (!videoEl || blobParts.length === 0) return;
         const blob = new Blob(blobParts, { type: mimeType || 'video/webm' });
         blobParts = [];
-        const url = URL.createObjectURL(blob);
-        const prev = currentUrl;
-        currentUrl = url;
-        videoEl.src = url;
-        videoEl.play().catch(() => {});
-        if (prev) setTimeout(() => { try { URL.revokeObjectURL(prev); } catch {} }, 3000);
+        needsInitSegment = false;
+        playRelayUrl(URL.createObjectURL(blob));
       }, 1000);
     }
 
@@ -179,6 +192,7 @@
       /** 收到主机 offer */
       async onOffer(sdp, viewerId, seq) {
         // 中继模式下主机不会发 offer，这里必然是新 P2P 尝试
+        if (mode === 'relay' || mode === 'relay-blob') stopRelayPlayback();
         if (pc) { try { pc.close(); } catch {} }
         // 显式置 null 再建新 PC。
         //
@@ -222,6 +236,7 @@
         pc = p;
 
         p.ontrack = (e) => {
+          if (pc !== p) return;
           bus.emit('track', e.streams[0] || new MediaStream([e.track]));
         };
 
@@ -347,17 +362,14 @@
       async report() {
         const out = {};
         // 中继模式下没有 pc，主机也不需要 framesDecoded 做存活判定
-        // （看门狗在 enableRelay 时已被清掉）。直接跳过，省掉每 2 秒一次的信令。
+        // 直接跳过，省掉每 2 秒一次的信令。
         // HUD 改用 localStats() 本地渲染，见 view.html#startStats。
         if (mode === 'relay' || mode === 'relay-blob') return out;
-        // 未连接（connecting/failed/…）时不发：此时的 payload 只有信号层
-        // rtt，而主机的 onViewerStatus 会无条件刷新 L.lastReport —— 等于用
-        // 无效报告把看门狗的"报告新鲜度"守卫（REPORT_STALE_MS 豁免）喂成
-        // 摆设。今天恰好被 `L.lastDecoded < 0` 的前置判定挡住而未产生实害，
-        // 但那是**判定顺序的巧合**，不是设计；从源头不发才是正解。
+        // 仅已连接的媒体链路具有可用的接收统计。
         if (!pc || pc.connectionState !== 'connected') return out;
+        const target = pc;
         try {
-          const stats = await pc.getStats();
+          const stats = await target.getStats();
           let rtt = null, jitter = null, fps = null, w = 0, h = 0, lost = 0, recv = 0;
           let framesDecoded = null;
           stats.forEach((r) => {
@@ -390,23 +402,16 @@
         // 刚连上时 getStats 还没有 succeeded 的 candidate-pair，若此刻用 signal.rtt
         // 冒充，HUD 的"延迟"与主机 stats 都会短暂显示一个错误值，误导用户判断链路。
         // 宁可诚实显示「—」，等真实 candidate-pair 出来再填（通常 1~2 秒内）。
+        if (target !== pc || target.connectionState !== 'connected') return {};
         signal.send({ type: 'viewer-status', payload: out });
         return out;
       },
 
       destroy() {
-        clearTimeout(blobTimer);
-        blobTimer = null;   // 清掉悬空 id；也保证本实例的"已排程"状态不留残迹
-        try { sourceBuffer && mediaSource && mediaSource.readyState === 'open' && mediaSource.endOfStream(); } catch {}
+        stopRelayPlayback();
         try { pc && pc.close(); } catch {}
         pc = null;
-        // 释放 ObjectURL，避免长时间运行反复切换链路时泄漏
-        if (currentUrl) { try { URL.revokeObjectURL(currentUrl); } catch {} currentUrl = null; }
         if (videoEl) { try { videoEl.removeAttribute('src'); videoEl.srcObject = null; } catch {} }
-        mediaSource = null;
-        sourceBuffer = null;
-        queue = [];
-        blobParts = [];
         // mode 必须一并复位。否则 destroy 后它仍停留在 'p2p-host'，
         // 调用方据此判断"连接还在"（如断线重建前的自恢复检查）就会误判，
         // 从而跳过本该执行的重建流程。

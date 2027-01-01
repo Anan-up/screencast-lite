@@ -135,7 +135,6 @@ function startServer(port) {
     // ---------- 大屏加入 + 等 P2P 真正建立 ----------
     await viewPage.goto(`${BASE}/view?r=${code}&debug=1`, { waitUntil: 'domcontentloaded' });
     await viewPage.waitForFunction(() => !!window.__vx && !!window.__signal, { timeout: 15000 });
-    await viewPage.evaluate(() => { document.querySelector('#btnJoin').click(); });
     await viewPage.waitForFunction(() => window.__joined === true, { timeout: 15000 });
     ok('② 大屏成功加入（__joined === true）', true);
 
@@ -173,6 +172,7 @@ function startServer(port) {
       console.log(`\n通过 ${pass}/${pass + fail}（已跳过）`); process.exit(0);
     }
     ok('④ 已切到中继模式（观看端无 pc，杜绝 pc-failed 兜底）', true);
+    ok('扫码自动入房只发送一次 join', await viewPage.evaluate(() => __joinLog.length === 1));
 
     const before = await viewPage.evaluate(() => ({
       joins: window.__joinLog ? window.__joinLog.length : 0,

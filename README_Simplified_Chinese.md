@@ -2,14 +2,20 @@
 
 # 极简投屏 · Screencast Lite
 
-把一个网页的画面，实时投到另一个网页。**纯白极简风格**，局域网 P2P 直连优先，不行自动降级服务器中转。
+把屏幕、窗口或浏览器标签页实时投到最多 8 台接收设备。优先使用 WebRTC 直连，直连失败时自动切换到 WebSocket 中转。
+
+**[下载 v0.2](https://github.com/Anan-up/screencast-lite/releases/download/v0.2/screencast-lite.zip)** · [版本说明](releases/v0.2.md)
+
+v0.2 支持从本机 `localhost` 控制台生成手机可用的局域网二维码。多台设备走中转时，发送端只上传一份视频。新设备中途加入中转时，已有设备可能会短暂重新同步。
 
 ## 快速开始
 
+安装 Node.js 16 或更高版本。解压发布包或克隆仓库后，在 `screencast-lite` 的上一级目录执行以下命令。
+
 ```bash
-cd screencast
-npm install          # 运行依赖仅 ws（WebSocket 服务端）
-node server/server.js
+cd screencast-lite
+npm install --omit=dev
+npm start
 ```
 
 > **用 pnpm？** 仓库里的 `pnpm-lock.yaml` 同时锁定了运行依赖 `ws` 与开发依赖
@@ -17,8 +23,7 @@ node server/server.js
 > `pnpm install --frozen-lockfile` 与 `pnpm install` 都可直接用。
 > 若只想装运行依赖、跳过 `puppeteer-core`，用 `pnpm install --prod` 即可。
 >
-> **用 npm？** 完全忽略 `pnpm-lock.yaml`：`npm install` 只装
-> `dependencies` 里的 `ws`，`npm i -D puppeteer-core` 才装测试用浏览器驱动。
+> **用 npm？** `npm install` 默认安装运行依赖 `ws` 和测试驱动 `puppeteer-core`。只运行服务可用 `npm install --omit=dev`，仅安装 `ws`。
 
 启动后终端会打印可用地址：
 
@@ -28,7 +33,9 @@ node server/server.js
 局域网大屏   http://192.168.x.x:8080/view
 ```
 
-**用法**：要投屏的电脑打开 `/cast` → 点「选择屏幕并开始投屏」→ 大屏设备打开 `/view` → 输入 4 位房间码（或直接扫二维码）。
+**用法**　发送端在本机打开 `http://localhost:8080/cast`，点「选择屏幕并开始投屏」。接收设备打开 `/view`，输入 4 位房间码，也可直接扫码加入。
+
+服务监听所有网卡时，通过 `localhost` 打开的发送端会用局域网 IPv4 地址生成二维码。若有多个地址，选与手机同一网络的地址。仅本机可用时，页面会隐藏二维码并提示。通过域名访问时，链接沿用原协议、域名和端口。
 
 ## 技术栈
 
@@ -66,7 +73,7 @@ node server/server.js
 
 > **中继模式的 HUD**：这条链路没有 `RTCPeerConnection`，`getStats()` 拿不到任何数据。所以分辨率与帧率改为从 `<video>` 元素本地采集（`videoWidth/videoHeight`、`getVideoPlaybackQuality().totalVideoFrames` 差分）；**RTT 无从观测，恒显示「—」** —— 中转本来就没有可测的链路往返时延，这是诚实的结果而非缺失。
 
-> **多屏共享编码器**：无论接了几块大屏，中转只用**一个** `MediaRecorder`。分片按 8 字节 `viewerId` 前缀在服务端定向转发到对应大屏 —— 8 块屏也只跑一份 VP8/VP9 编码，不会出现 8 个编码器同时烧 CPU 的情况。
+> **多屏中转**　各接收端共享一个 `MediaRecorder`。服务端返回 `created.relayGroup=true` 时，2 到 8 台中转设备共用一份上行数据。每帧依次包含 `@relay:N`、N 个各占 8 字节的 `viewerId` 和一份 WebM 数据。服务端只转发给列出的设备。单屏或旧版服务端沿用 8 字节前缀逐台发送。若中途有设备转入中转模式，已有中转设备会短暂重新同步，以便各端收到新的 WebM 初始化段。
 
 ### 大屏与发送端的断线行为
 
@@ -195,7 +202,7 @@ npm test          # 内部由 test/run-all.js 负责拉起 server → 跑完 →
 | `test/replaced-guard.js` | 协议层黑盒（真实 ws 连服务端） | **对照组**：以 viewer 身份 join 的连接，其 `offer` / 二进制帧**确实会**被转发给 host —— 这正是"非 host 连接会落进 `else` 分支"的缺陷根因；**不变量**：同码被占用时新 ws 换码（佐证"存活 host 占位时不发生接管"） |
 | `test/replaced-guard-race.js` | 协议层黑盒 + 本地白盒复刻 | **不变量**：可观测时序下旧 host 均收不到 `replaced`（S5 因 `terminate()` 后无法从外部观测，记 `hit=null` 并**排除在断言外**，不冒充证据）；**A/B 对照**：把守卫从"本地复刻的转发器"里摘掉后，5 条消息立刻泄漏（含 `viewerId: undefined` 的错乱形态），装回守卫则全拦 |
 | `test/reconnect.js` | 浏览器（puppeteer） | **P0**：`close()` 后 11s 仍为 CLOSED（永不重连）；`reconnectNow()` 后回到 OPEN；`close()` 的永久关闭语义不被误伤 |
-| `test/reconnect-closing.js` | 浏览器（puppeteer） | **P1**：在同一 tick 内 `close()` + `reconnectNow()` **确定性命中 CLOSING 窗口**，验证不产生孤儿连接（撤修则观测到 `openNow=2`，两条 ws 同时 OPEN） |
+| `test/reconnect-closing.js` | 浏览器 | 连接握手、关闭和退避等待期间不会重复建连。 |
 | `test/replaced-ux.js` | 浏览器（puppeteer，劫持 `textContent` setter） | **UX**：房间被接管后的链路文案应为 `房间被接管，正在重连` → `…(n)` → `服务已连接`，**不得**中途冒出一条裸的"连接中断"（会被误读为网络故障）；普通掉线仍显示"连接中断"（标记不残留误报） |
 | `test/quality-injection.js` | 浏览器（puppeteer，canvas 伪流） | **回归**：新加入的大屏拿到的 `maxBitrate/maxFramerate` 必须等于**当前**用户选择（三档验 1.5M / 4M / 15M）。撤修后三档全部塌回 4M/30（3/7）——证明它抓得住"硬编码"这个缺陷 |
 | `test/newcode-cleanup.js` | 浏览器（puppeteer，`__forceStarted` 钩子） | **回归**：点「换一个」后传输层 `peers` 必须清空、`stats.total` 归零。撤修后残留 3 条（4/6）——正是"UI 归零但传输层不归零"的脱钩缺陷 |
@@ -206,24 +213,27 @@ npm test          # 内部由 test/run-all.js 负责拉起 server → 跑完 →
 | `test/static-hygiene.js` | 静态扫描（无浏览器依赖，恒可运行） | **卫生**：扫描 6 个文件的解构声明，报出"解构了但从未使用"的变量；附带**反向自检**（合成样例必须被报出，证明"零发现"不是检测器坏了），`const { fps }` / `const { vt, at }` 两条历史问题的契约断言，以及 **`test/*.js` 不得硬编码 node_modules 绝对路径**（某用例曾 require `/tmp` 下的绝对路径，在没有该目录的环境里被 try/catch 兜住后 exit(0)，run-all 只看退出码 → 唯一覆盖 P0 洪水缺陷的用例静默 SKIP 却报"通过"） |
 | `test/crossroom.js` | 协议层黑盒（三条真实 ws：host A / host B / viewer） | **回归**：同一条 viewer ws 从房间 A 切到 B 时，旧房间引用必须清干净——老 host 收到 `viewer-left`、`viewerId` 被重新分配（不复用会让旧 host 的 `removeViewer` 误伤新房间 peer）、且关闭时只有 B 收到通知。撤修后老 host 收不到 `viewer-left`（9/10） |
 | `test/stale-cond.js` | 浏览器（puppeteer，`__rejoin.forceStale*` 钩子） | **白盒**：`forceStale` 需 `withinWindow` 与 `advanced` **同时**为假才判定"冻结"；用 `forceStaleDrift()` 反例证明旧实现把"仍在推进"误判为冻结。8/8 |
-| `test/relay-nochurn.js` | 浏览器（puppeteer，`__vx.startRelayPlayback()`） | **回归**：已切中继后 `scheduleRejoin(false)` 必须撤销重建——`mode` 保持 `relay`、`rejoinInFlight` 为假、`rejoinAttempts` 停在 0。撤修后 `mode` 翻成 `connecting`、`attempts=1`（3/6），即"切中继→重建 P2P→又失败"的震荡 |
+| `test/relay-nochurn.js` | 浏览器 | 直接进入中转时画面可见，并撤销多余的 P2P 重建。 |
 | `test/selfheal.js` | 浏览器（puppeteer，canvas `captureStream` 喂 `#video`） | **回归**：判定"画面还活着"而撤销本次重建后**必须重新排程**。撤修则 `rejoinChecks` 冻在 1、`lastVideoTime` 停止更新（5/7），正是"撤销即终 → 画面永久冻结到手动刷新"的缺陷。7/7 |
 | `test/unload-no-leave.js` | 浏览器（puppeteer，`__sent` 出站打点） | **P0 回归**：`beforeunload` 里 `track.stop()` 会触发 `ended` → `endSession()` → 发 `leave`，把刚发出的 `host-away` 顶掉、房间立即销毁（README 承诺的"刷新后大屏无感续播"失效）。用例用 `unloading` 钩子构造两组对照：正常停止 `__sent=["leave"]`，卸载中 `__sent=[]`。撤修后卸载中仍发出 leave（6/7） |
-| `test/pause-watchdog.js` | 浏览器（puppeteer，真 host+viewer 双页 + `forceStall`） | **P1 回归**：暂停推送时接收端 `framesDecoded` 停增，而 `viewer-status` 仍定时上报，看门狗 15 秒后会把这条大屏**不可逆地**切中继。A/B 两组对照（`setPaused(false)` 应降级 / `setPaused(true)` 不降级）。撤修后 B 组 `mode` 变 `relay`（3/5） |
+| `test/pause-watchdog.js` | 浏览器 | 同一条真实 P2P 连接先暂停后恢复，模拟持续停滞只在恢复后触发中转。 |
 | `test/rejoin-schedule.js` | 浏览器（puppeteer，真 host 建房 + 两个 view 页） | **P1 回归**：①`host-return` 的 `scheduleRejoin(true)` 必须抢占挂起的退避定时器（旧代码 `if (rejoinTimer) return` 会把它吞掉 → 画面永久冻结）；②`leave()` 与 `onHostGone()` 各自都要清 `rejoinTimer`/`rejoinInFlight`。**两处分别 A/B**：只撤 `onHostGone` 那处 → 12/14。另有前置守卫自检（`scheduleRejoin` 的首道 `if (!roomCode \|\| !signal \|\| signal.state !== 1) return` 必须放行）：A/B 里 `__signal.close()` 破坏前置条件 → 该断言转红、连带下游用例降为 11/15 |
 | `test/join-failed-backoff.js` | 浏览器（puppeteer，真 host 建房 + host-away 优雅窗口 + `__joinLog` 出站打点） | **P0 回归**：host-away 优雅窗口内 `room.host=null`，大屏重建发出的 join 必收 `join-failed`；旧代码在该分支调 `scheduleRejoin(true)`（delay=0、不计配额、不进限流）→ "join-failed → 立即 join"的 RTT 洪水（本地实测 **4 秒 29,773 次**）。修复后走 `scheduleRejoin(false)` 退避。断言：4s 窗口 join ≤5、`rejoinAttempts>0`（配额被消耗）、`rejoinInFlight` 保持 true（退避链不断）。附带 **force 抢占 force 定时器不得多减 `rejoinAttempts`**（`rejoinTimerFromForce` 来源标记）的撞车用例。**分别 A/B**：撤 Bug 1 修复 → 29,773 次（5/8）；撤 Bug 2 修复 → `before=2 after=0`（7/8） |
 | `test/server-restart-rejoin.js` | 浏览器（puppeteer，私有端口起独立服务 + 真 host+viewer 双页 + `SIGKILL` 杀服务再重启） | **P2.5 回归**：服务器进程被杀/重启时，观看端 ws 关闭 → close 处理器只换横幅不清 `joined` → 信令重连后 open 的 `!joined` 守卫挡住重新 join，大屏成为新服务器上的"幽灵"（新实例无旧房间状态，`room-closed` 不可能补发）。**关键前置**：杀服务前用 `__host.forceStall` 把会话强制切到中继（观看端无 pc 可 failed），否则 P2P 模式下旧代码经 `pc failed → scheduleRejoin` 也能缓慢自愈、A/B 抓不住"永久卡死"这个缺陷形态。修复后 close 清 `joined` 并置 `sessionSevered`，open 对被切断过的会话销毁旧传输层（`destroy` 把 mode 复位为 `connecting`，否则退避链"决策 1"把重 join 误判成"已处于中继"而撤销）+ 置 `rejoinInFlight`（join-failed 走退避链）+ 立即重 join。**A/B**：撤修复 → 10/14（⑦ `joined` 残留 true、⑪ `__joinLog` 零增长、⑫ 未重新加入、⑬ 横幅卡死 4 处红） |
-| `test/url-malformed.js` | 协议层黑盒（真实 HTTP 请求服务端） | **P1 回归**：`GET /%`（含未转义 `%`）旧代码在 `serveStatic` 的 `decodeURIComponent` 抛**未捕获** `URIError` → 进程退出（DoS）。修复后用 try/catch 包住解码、返回 400 且不死。断言：返回 400 且服务端进程随后仍存活。**A/B**：撤 Bug 2 修复 → 服务端退出（1/4，其余断言因服务已死而连带失败） |
-| `test/relay-frame-cap.js` | 协议层黑盒（真实 host ws 发二进制分片） | **P1 回归**：中继分片超过 `RELAY_FRAME_MAX`（1MB）必须被服务端**丢弃**，且不得误伤 ≤1MB 的合法分片（15Mbps/120ms 下最大合法分片约 225KB）。`frame()` 用 8 字节空格补齐的 `viewerId` 前缀模拟真实帧头。**A/B**：撤 Bug 8 修复 → 超限分片被转发（3/4，一条断言因大帧成功到达而红） |
-| `test/relay-degrade.js` | 浏览器（puppeteer，劫持 `MediaSource` + 伪造 signal 喂 vx） | **P1 回归**：①Bug 1 中继 blob 播放的 `scheduleBlobPlay` 不得用 `clearTimeout` 后重排（分片到达快于 1s → 定时器永饿死 → 永久黑屏）；②Bug 4 `addSourceBuffer` 失败必须降级为 `relay-blob`（移交已到分片）；③Bug 6 `destroy()` 必须清 `blobTimer`。**分别 A/B**：撤 Bug 1 → 黑屏不恢复（5/6）；撤 Bug 4 → 卡死不降级（5/6） |
-| `test/host-stats-classify.js` | 浏览器（puppeteer，白盒 `getPeers()`） | **P1 回归**：`cast.html` 的 stats 把 `p2p-relay` 错误归为 `p2p`；修复后 `e.mode==='relay' \|\| e.mode==='p2p-relay'` 才计入 `relay`（与 `updateModeTag` 对齐）。**A/B**：撤 Bug 3 修复 → `p2p-relay` 仍算 `p2p`（2/4） |
-| `test/report-gating.js` | 浏览器（puppeteer，`__sent` 出站打点） | **P1 回归**：未连接（非 `connected`）时 `viewer.report()` 不得发出 `viewer-status`（空 payload 会污染看门狗 freshness 守卫）。用 delta 计数（断言 `sent.length - before`），避免累计计数在 A/B 下因"本就该发的无效报告"误红。**A/B**：撤 Bug 9 修复 → 未连接仍上报（1/2） |
+| `test/url-malformed.js` | HTTP | 畸形路径返回 400，服务保持可用。验证 gzip、304 缓存校验及配置接口的 `no-store`。 |
+| `test/relay-frame-cap.js` | WebSocket | 验证单播、8 台定向转发、重复目标去重、超限帧与截断帧丢弃。1 MiB 上限包含帧头。 |
+| `test/relay-degrade.js` | 浏览器 | Blob 降级、队列上限、播放追帧和销毁后迟到的回调。 |
+| `test/qr-pairing.js` | 浏览器 | 扫码链接、多网卡切换、仅本机提示及 HTTPS 地址保留。 |
+| `test/relay-multi.js` | 浏览器 | 两台大屏先后加入并实际解码，共享一份上行，一台离开后恢复单播。 |
+| `test/relay-sender.js` | Node.js | 共享编码、分片上限、旧版单播、录制错误和解码停滞判定。 |
+| `test/host-stats-classify.js` | 浏览器 | TURN 与中转分类、设备状态按行更新、离开后清除旧状态。 |
+| `test/report-gating.js` | 浏览器 | 仅已连接的 P2P 会话上报 `viewer-status`。 |
 | `test/turn-urls-split.js` | 浏览器（puppeteer，白盒 `Cast.buildIceServers`） | **P1 回归**：`turn.urls` 为逗号分隔字符串（`turn:a,turn:b`）必须拆成多条目；旧代码整串塞进 `rtcConfig.iceServers[].urls`（既非 string 也非 array 的逗号串）→ 该 TURN 失效。**A/B**：撤 Bug 7 修复 → 逗号串不被拆（1/4） |
 | `test/addviewer-vs-reset.js` | 浏览器（puppeteer，劫持 `RTCPeerConnection.createOffer` 闸门 + `__signal.close()`） | **防护锁定**：Bug 5 报告断言 `cast.html` 的 `viewerMap` 与 `host.peers` 存在"短暂脱钩窗口"会留僵尸 peer；实测该窗口**不可达**（`insert-before-await` + `delete-on-reset` 使僵尸不可达），故本用例不是"撤修复转红"，而是**证明撤销路径安全**——断连瞬间挂起的 `addViewer` 在重连后不产生孤儿 peer（4/4 恒绿，作为防御性不变契约） |
 
 > `replaced` 相关的两个测试最早只存在于开发用的临时目录，未随项目发布，导致本文档的引用一度指向不存在的文件。现已纳入 `test/` 并接入 `npm test`。它们是"为什么保留 `replaced` 死代码"这一论证的证据链，缺了它们 0/5 与 A/B 结论就无法被复核。
 >
-> 上表**全部 28 个用例文件**均在仓库 `test/` 目录内，并由 `test/run-all.js` 的 `SUITES` 统一调度；此前的"开发期用例"（`stale-cond` / `relay-nochurn` / `selfheal` / `crossroom`）已全部补为正式文件，不再是死引用。
+> 上表**全部 31 个用例文件**均在仓库 `test/` 目录内，并由 `test/run-all.js` 的 `SUITES` 统一调度；此前的"开发期用例"（`stale-cond` / `relay-nochurn` / `selfheal` / `crossroom`）已全部补为正式文件，不再是死引用。
 
 **普通大屏发的信令仍会被正常转发**（守卫只针对已死/被替换的连接）：`offer`/`answer`/`ice`/`viewer-status` 全部照常，二进制中继帧同样走 `room.host.send`。任何"加了守卫导致正常流程变慢/中断"的回归都会在这两个测试的"未误伤"分组里暴露。
 
@@ -260,10 +270,10 @@ npm test          # 内部由 test/run-all.js 负责拉起 server → 跑完 →
 
 | 方法 | 行为 | 适用场景 |
 |---|---|---|
-| `close()` | 置 `closedByUser = true`，此后 `ws.onclose` **直接 return**，信令层**永不重连** | 仅限页面即将卸载（`beforeunload`）——此时确实不该再重连 |
-| `reconnectNow()` | 断开当前 ws 并走**正常指数退避重连** | 需要"换一条新 ws 继续用"的一切场景 |
+| `close()` | 清除待执行的重试并停止自动重连 | 页面即将卸载（`beforeunload`） |
+| `reconnectNow()` | 恢复自动重连，按当前连接状态处理 | 无需刷新页面即可恢复信令 |
 
-**为什么 `close()` 不能用于"想重连"**：`closedByUser` 是单向标记，`connect()` 里从不复位。一旦调用，此后任何断开都不会再触发重连，页面永久卡在「连接中断」，只能刷新。
+`close()` 会停止自动重连，显式调用 `reconnectNow()` 可恢复。
 
 `reconnectNow()` 内部有三处处理，**每一处都不可省**，缺任一都会静默失效：
 
@@ -272,15 +282,16 @@ npm test          # 内部由 test/run-all.js 负责拉起 server → 跑完 →
 - 不复位 `closedByUser` → 本方法的正确性**依赖调用顺序**：只要此前有人（哪怕是别处代码）调过一次 `close()`，残留的 `true` 就会让后续所有 `reconnectNow()` 都短路。复位后本方法自洽：无论此前发生过什么，调用它就一定会重连。
 - 不复位 `retry` → 两条分支行为不一致。`OPEN` 分支走 `ws.close()` 后，`onclose` 里 `600 * 1.6^retry` 会用**当前** retry 值；若此前已连续失败 5 次（`retry=5`），用户点"重连"却要等约 6.3 秒才开始，与"立刻重连"的语义不符。所以把 `retry = 0` 提到分支之前，两条路径都从 0 起算。
 
-**2. `readyState` 必须三分支，不能写成 `>= 2`**
+**2. 按 WebSocket 状态分别处理**
 
 WebSocket 的 `onclose` **只派发一次**，但 `CLOSING(2)` 与 `CLOSED(3)` 在"`onclose` 是否已派发"上恰好相反：
 
 | readyState | 含义 | onclose 是否已派发 | 正确处置 |
 |---|---|---|---|
+| `0` CONNECTING | 正在握手 | 否 | 复用正在建立的连接 |
 | `1` OPEN | 正常 | 否 | 主动 `ws.close()`，交给 `onclose` 走退避重连 |
 | `2` CLOSING | 正在关闭（握手期间） | **否，即将派发** | **摘除旧 socket 的事件回调**，再立即 `connect()` |
-| `3` CLOSED | 已关闭 | 是 | 直接 `connect()`——再 `ws.close()` 不产生新事件 |
+| `3` CLOSED | 已关闭 | 是 | 取消待执行的退避重试，直接 `connect()` |
 
 把 `2` 和 `3` 合并成 `>= 2`（早期实现即如此）会导致 **CLOSING 时抢先生的 ws 变成孤儿连接**：
 
@@ -295,7 +306,7 @@ WebSocket 的 `onclose` **只派发一次**，但 `CLOSING(2)` 与 `CLOSED(3)` �
 
 为什么 CLOSING 选择"摘回调 + 立即重连"而不是"什么都不做、等 onclose"：后者虽然也不会产生孤儿，但用户要等几十到几百毫秒才恢复。`reconnectNow()` 的语义就是"我要立刻换一条"，所以摘掉旧回调消除撞车风险、同时立刻建新连接。
 
-**3. 三个分支的边界必须由 `readyState` 精确判定**，不能靠 `>=` 之类的范围比较——`CLOSING` 与 `CLOSED` 的处置是**相反**的，把它们归为一类就是本 bug 的成因。
+**3. 取消挂起的重试。** `close()` 和 `reconnectNow()` 都会清除重连定时器。若 `close` 监听器已同步发起新连接，旧连接随即停止安排重试。
 
 各处的 A/B 对照验证：
 
@@ -317,14 +328,7 @@ WebRTC 有个坑：网络悄悄断掉时，`connectionState` 可能长时间停�
 - 采集**静止桌面**时编码器可能长时间零输出，用发送端指标会把健康的低延迟 P2P 误判为失效；
 - 观看端多半挂在一边当显示器，页面进了后台会被 Chrome/Safari 把定时器**节流到分钟级**，"多久没收到回报"同样不能作为失效依据。
 
-因此只有在「接收端连续 15 秒解码帧数零增长」时才降级，且真实掉线由 `connectionState` / `iceConnectionState` 变更直接覆盖。
-
-**回报本身也会被节流**，所以「多久没收到回报」只用来**跳过**本轮判定，绝不用来**触发**降级：
-
-- 若距上次回报超过 30 秒，说明接收端回报被节流或已中断，此时无法判断画面对端是否真在解码 → 本轮直接跳过，既不累计停滞时长也不降级；
-- 只有在回报持续正常到达、且 `framesDecoded` 连续 15 秒不增长时，才认定静默中断。
-
-否则会出现一个隐蔽的假阳性：后台标签页里定时器被节流 → 回报停止 → `decodedGrew` 冻结在最后一次的 `false` → 停滞计时一直累加 → 15 秒后把一个**本来健康的 P2P 连接**降级成中转。
+接收端通常每 2 秒上报一次。发送端在 P2P 已连接时按有效的 `viewer-status` 上报判断，只有 `framesDecoded` 连续至少 15 秒保持不变才切中转。暂停、断连、无效计数、计数变化或上报间隔超过 6 秒都会重新计时。单纯缺少上报不会触发中转，明确的连接失败仍由 `connectionState` 和 `iceConnectionState` 处理。
 
 ### 链路类型的判定
 
@@ -382,19 +386,19 @@ realm=your-server.com
 
 - 房间码 4 位，字符集剔除易混字符（`0/O/1/I`），由 `crypto.randomInt` 生成
 - 单房间最多 8 块大屏
-- 房间 6 小时无活动自动回收
+- 房间 6 小时无活动自动回收，发送端的心跳应答会刷新活跃时间。
 - 发送端停止投屏 / 关闭页面时立即作废房间，大屏同步收到通知
 
 ## 浏览器要求
 
 需要支持 `getDisplayMedia` + `MediaRecorder` + `MediaSource` 的现代浏览器（Chrome / Edge / Firefox 较新版本）。
 
-> **HTTP 环境提示**：浏览器通常只在 HTTPS 或 `localhost` 下开放屏幕采集。本项目默认放行局域网私有网段（`10.x` / `192.168.x` / `172.16-31.x` / `*.local`），所以局域网内用 `http://192.168.x.x:8080` 直接访问即可。公网部署请务必上 HTTPS。
+> **屏幕采集**　发送端请用 `localhost` 或 HTTPS。CORS 响应头无法为局域网 HTTP 页面授予屏幕采集权限。接收端可通过局域网 HTTP 地址观看。
 
 ## 项目结构
 
 ```
-screencast/
+screencast-lite/
 ├── server/
 │   └── server.js          # 静态托管 + WebSocket 信令 + 房间管理 + 二进制中继 + TURN 凭据
 ├── public/
@@ -432,13 +436,16 @@ screencast/
 │   ├── url-malformed.js       # 协议层：畸形 URL 不打死服务（GET /% → 400）
 │   ├── relay-frame-cap.js     # 协议层：中继分片 1MB 上限（超限丢弃）
 │   ├── relay-degrade.js       # 浏览器：blob 定时器洪水 / addSourceBuffer 降级
+│   ├── qr-pairing.js          # 浏览器扫码配对与地址选择
+│   ├── relay-multi.js         # 浏览器双屏中转播放
+│   ├── relay-sender.js        # Node.js 中转分片与看门狗
 │   ├── host-stats-classify.js # 浏览器：stats 把 p2p-relay 归入 relay
 │   ├── report-gating.js       # 浏览器：未连接时不发无效 viewer-status
 │   ├── turn-urls-split.js     # 浏览器：buildIceServers 归一化 TURN 地址
 │   ├── addviewer-vs-reset.js  # 浏览器：断开时挂起 addViewer 不留僵尸（防护锁定）
 │   └── static-hygiene.js      # 静态：未使用解构变量 + 注释契约
 ├── package.json
-├── pnpm-lock.yaml         # 依赖锁定（仅 ws；用 npm 安装时可忽略）
+├── pnpm-lock.yaml         # 依赖锁定（ws + puppeteer-core；用 npm 安装时可忽略）
 └── README.md
 ```
 
@@ -451,7 +458,9 @@ screencast/
 | `GET /api/config` | 获取 ICE 配置（含动态 TURN 凭据） |
 | `GET /api/health` | 健康检查，返回房间数与运行时长 |
 | `GET /cast` | 发送端页面 |
-| `GET /view` | 接收端页面（支持 `?r=ABCD` 预填房间码） |
+| `GET /view` | 接收端页面，可加 `?r=ABCD` 自动加入房间 |
+
+静态文件使用 `ETag` 校验缓存。浏览器支持 gzip 时，服务端会压缩不超过 256 KiB 的 HTML、CSS 和 JavaScript 文件。`/api/config` 始终返回 `Cache-Control: no-store`。
 
 ## 调试与自动化测试
 
@@ -460,7 +469,7 @@ screencast/
 | 页面 | 全局对象 | 用途 |
 |---|---|---|
 | 发送端 `/cast?debug=1` | `window.__signal` | 信令实例（含 `.socket`，可强制断开以模拟掉线） |
-| | `window.__host` | 传输层实例（含 `peerIds` 当前 peer id 列表、`peerModes` id→mode 映射、`peerState(id)` pc 连接状态、`peerLiveness(id)` 看门狗输入、`forceStall(id, s)` 把停滞时间戳推旧、`setPaused(bool)` 暂停开关） |
+| | `window.__host` | 传输层实例（含 `peerIds` 当前 peer id 列表、`peerModes` id→mode 映射、`peerState(id)` pc 连接状态、`peerLiveness(id)` 看门狗输入、`forceStall(id, s)` 模拟持续解码停滞、`setPaused(bool)` 暂停开关） |
 | | `window.__sent` | 出站信令痕迹（`[{type, t}]`），用于断言"某条消息**没有**被发出" |
 | | `window.__endSession` / `__setUnloading` | 直接驱动会话结束路径，复现卸载期间的行为 |
 | | `window.__forceStarted` | 把 `started` 置位，使自动化能触达 `if (!started) return` 守卫后的分支（如「换一个」按钮）——headless 下无法走 `getDisplayMedia` 的系统选择器 |
@@ -493,10 +502,10 @@ npm test
 
 由 `test/run-all.js` 编排：自动（或复用）启动信令服务 → 依次跑 `test/` 下全部用例 → 收尾清理。端口可用 `TEST_PORT` 覆盖（默认 `8080`）。
 
-浏览器用例（共 21 个，含 `reconnect.js` / `rejoin-schedule.js` / `join-failed-backoff.js` / `server-restart-rejoin.js` / `relay-degrade.js` 等）需要 **Chromium + `puppeteer-core`**（开发依赖）。未安装 `puppeteer-core` 时这些用例会打印 `SKIP` 并以 0 退出，**不会**让 `npm test` 硬失败——只装运行依赖的用户仍能跑协议层与静态用例。为避免"跳过被误报成通过"，`run-all.js` 会区分 `SKIP` 与 `PASS`：汇总行会明确写出"X/28 通过，Y 个跳过"，且只在出现**真正失败**时才以非 0 退出。需要完整跑时：
+共 31 个测试文件，其中 23 个浏览器用例需要开发依赖 `puppeteer-core`。`npm test` 会在 Windows、macOS 和 Linux 的常见位置查找 Chrome、Chromium 或 Edge，显式设置的 `CHROME_PATH` 优先。若未安装 `puppeteer-core`，浏览器用例会标为 `SKIP`，单独计入跳过数。可按以下方式指定浏览器运行全套测试。
 
 ```bash
-npm i -D puppeteer-core      # 或全局可用后设置 CHROME_PATH 指向 chromium
+npm install
 CHROME_PATH=/usr/bin/chromium npm test
 ```
 

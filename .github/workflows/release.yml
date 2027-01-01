@@ -1,0 +1,33 @@
+name: Publish Screencast Lite v0.2
+
+on:
+  push:
+    branches: [main]
+    paths: [releases/v0.2.md]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'Anan-up/screencast-lite' && github.event.head_commit.message == 'Release Screencast Lite v0.2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and package tracked files
+        run: |
+          test "$(jq -r .version package.json)" = 0.2.0
+          git archive --format=zip --prefix=screencast-lite/ -o screencast-lite.zip "$GITHUB_SHA" -- \
+            .gitignore LICENSE README*.md package.json pnpm-lock.yaml project_screenshot.png public server test releases
+          unzip -tq screencast-lite.zip
+      - name: Publish the tagged release with its archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2 screencast-lite.zip --target "$GITHUB_SHA" \
+            --title "screencast-lite_v0.2" --notes-file releases/v0.2.md

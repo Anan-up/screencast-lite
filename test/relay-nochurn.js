@@ -39,15 +39,15 @@ function ok(n, c, e) { if (c) { pass++; console.log('  ✓ ' + n); } else { fail
   await page.waitForFunction(() => !!window.__vx && !!window.__rejoin, { timeout: 15000 });
   ok('调试把手已就绪', true);
 
-  // 让 vx 进入 relay 模式：直接走 startRelayPlayback（无需真实主机）。
-  // MediaSource 在 headless Chromium 下可用，会进入 mode='relay'；
-  // 若不可用则降到 'relay-blob' —— 两者都在决策 1 的判定集合里。
-  const modeBefore = await page.evaluate(() => {
+  // 模拟未收到过 P2P track 就进入中继，不能依赖先前的 track 使视频可见。
+  await page.evaluate(() => {
     window.__rejoin.reset();
-    return window.__vx.startRelayPlayback('video/webm;codecs=vp8');
+    window.__signal.emit('relay-begin', { mime: 'video/webm;codecs=vp8' });
   });
   await new Promise((r) => setTimeout(r, 800));
   const mode0 = await page.evaluate(() => window.__vx.mode);
+  const opacity = await page.$eval('#video', video => getComputedStyle(video).opacity);
+  ok('直接进入中继时视频可见', opacity === '1', 'opacity=' + opacity);
   console.log('   进入中继后 mode =', mode0);
   ok('已进入中继模式（relay 或 relay-blob）', mode0 === 'relay' || mode0 === 'relay-blob', `mode=${mode0}`);
 

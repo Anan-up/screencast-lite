@@ -1,6 +1,6 @@
 {
   "name": "screencast-lite",
-  "version": "1.0.0",
+  "version": "0.2.0",
   "private": true,
   "description": "极简投屏 - 网页间屏幕共享，局域网 P2P + 服务器中转双模式",
   "main": "server/server.js",

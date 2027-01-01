@@ -13,6 +13,7 @@
  * 退出码：任一条用例失败即把退出码设为非 0，便于 CI 判定。
  */
 const { spawn, spawnSync } = require('child_process');
+const { existsSync } = require('fs');
 const net = require('net');
 const path = require('path');
 
@@ -20,6 +21,26 @@ const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.TEST_PORT || 8080);
 const BASE_URL = `http://localhost:${PORT}`;
 const BASE_WS = `ws://localhost:${PORT}`;
+
+// puppeteer-core 不附带浏览器。只在未指定 CHROME_PATH 时查找常见安装位置。
+function findBrowser() {
+  if (process.platform === 'win32') {
+    const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA];
+    return roots.filter(Boolean).flatMap(root => [
+      path.join(root, 'Google/Chrome/Application/chrome.exe'),
+      path.join(root, 'Chromium/Application/chrome.exe'),
+      path.join(root, 'Microsoft/Edge/Application/msedge.exe'),
+    ]).find(existsSync);
+  }
+  if (process.platform === 'darwin') {
+    return ['Google Chrome', 'Chromium', 'Microsoft Edge']
+      .map(name => `/Applications/${name}.app/Contents/MacOS/${name}`).find(existsSync);
+  }
+  return [
+    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable', '/usr/bin/microsoft-edge', '/snap/bin/chromium',
+  ].find(existsSync);
+}
 
 // 用例顺序：协议层（快、无浏览器依赖）在前，浏览器用例在后
 const SUITES = [
@@ -29,11 +50,13 @@ const SUITES = [
   ['viewer-status-id.js', '协议层：viewer-status 的 viewerId 不得被 payload 覆盖'],
   ['url-malformed.js', '协议层：畸形 URL 不得打死服务（GET /% → 400 且存活）'],
   ['relay-frame-cap.js', '协议层：中继分片大小上限（超限丢弃 + 防误伤）'],
+  ['relay-sender.js', '发送端：上报间隔、共享编码、分片上限、旧协议与错误恢复'],
   ['static-hygiene.js', '静态：未使用的解构变量 + 注释契约（无浏览器依赖）'],
   ['reconnect.js', '浏览器：close()/reconnectNow() 语义'],
   ['reconnect-closing.js', '浏览器：CLOSING 窗口不产生孤儿连接'],
   ['replaced-ux.js', '浏览器：replaced 后的链路文案不被误报成网络错误'],
   ['quality-injection.js', '浏览器：新大屏拿到用户当前选择的画质'],
+  ['qr-pairing.js', '浏览器：局域网扫码地址、多网卡选择和域名保留'],
   ['newcode-cleanup.js', '浏览器：换码时清空传输层 peer（防幽灵大屏）'],
   ['viewer-teardown.js', '浏览器：主机结束后接收端彻底销毁传输层'],
   ['concurrent-addviewer.js', '浏览器：并发 addViewer 不得把健康大屏误推中继'],
@@ -47,6 +70,7 @@ const SUITES = [
   ['join-failed-backoff.js', '浏览器：join-failed 走退避（非 RTT 洪水）+ force 抢占计数'],
   ['server-restart-rejoin.js', '浏览器：服务器重启后大屏自动重新加入（P2.5）'],
   ['relay-degrade.js', '浏览器：blob 定时器洪水 / addSourceBuffer 降级 / destroy 残留'],
+  ['relay-multi.js', '浏览器：多屏实际中转播放、晚加入、单份上行与退出'],
   ['host-stats-classify.js', '浏览器：stats 把 p2p-relay 归入 relay（与 updateModeTag 对齐）'],
   ['report-gating.js', '浏览器：未连接时 viewer.report() 不发无效报告'],
   ['turn-urls-split.js', '浏览器：buildIceServers 归一化 turn.urls（逗号分隔容错）'],
@@ -109,7 +133,10 @@ async function waitForPort(port, timeoutMs = 10000) {
 
   let failed = 0;
   let skipped = 0;
-  const env = { ...process.env, BASE_URL, BASE_WS, TEST_PORT: String(PORT) };
+  // 部分协议用例直接读取 PORT，必须与浏览器用例的 BASE_URL 指向同一服务。
+  const env = { ...process.env, BASE_URL, BASE_WS, TEST_PORT: String(PORT), PORT: String(PORT) };
+  const browser = env.CHROME_PATH || findBrowser();
+  if (browser) env.CHROME_PATH = browser;
 
   for (const [file, desc] of SUITES) {
     console.log('═'.repeat(64));
